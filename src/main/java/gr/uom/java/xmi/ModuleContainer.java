@@ -31,9 +31,12 @@ public class ModuleContainer implements VariableDeclarationContainer {
 	//all comments of the module, including the ones distributed to the code elements of the module
 	private List<UMLComment> allComments = new ArrayList<>();
 	private List<UMLClass> nestedClasses = new ArrayList<>();
+	private List<UMLTypeAlias> typeAliases = new ArrayList<>();
 	//a list, as the classes are equal by name, i.e., interface Variables declared in several tests
 	private List<NestedClassDeclaredInCallback> nestedClassesDeclaredInCallbacks = new ArrayList<>();
 	private record NestedClassDeclaredInCallback(UMLClass nestedClass, LambdaExpressionObject callback) {}
+	private List<TypeAliasDeclaredInCallback> typeAliasesDeclaredInCallbacks = new ArrayList<>();
+	private record TypeAliasDeclaredInCallback(UMLTypeAlias typeAlias, LambdaExpressionObject callback) {}
 	private List<UMLOperation> nestedOperations = new ArrayList<>();
 	private List<UMLAttribute> nestedAttributes = new ArrayList<>();
 	private List<UMLImport> nestedImports = new ArrayList<>();
@@ -71,7 +74,12 @@ public class ModuleContainer implements VariableDeclarationContainer {
 	}
 
 	private static boolean isTestCall(AbstractCall call) {
-		return call != null && (call.getName().startsWith("describe") || (call.getName().equals("add") && call.getExpression() != null && call.getExpression().startsWith("storiesOf("))) && call.arguments().size() > 0;
+		return call != null && (isTestSuiteName(call.getName()) || (call.getName().equals("add") && call.getExpression() != null && call.getExpression().startsWith("storiesOf("))) && call.arguments().size() > 0;
+	}
+
+	//context(...) is the alias of describe(...) in Mocha, i.e., context('when providing a namespace', function () {...}) in store.spec.ts (compass 00209272)
+	private static boolean isTestSuiteName(String name) {
+		return name.startsWith("describe") || name.equals("context");
 	}
 
 	private static boolean containsDescribe(List<AbstractStatement> statements) {
@@ -117,7 +125,7 @@ public class ModuleContainer implements VariableDeclarationContainer {
 				List<AbstractStatement> statements = lambda.getBody().getCompositeStatement().getStatements();
 				for(AbstractStatement s : statements) {
 					AbstractCall call = s.invocationCoveringEntireFragment();
-					if(call != null && call.getName().startsWith("describe") && call.arguments().size() > 0) {
+					if(call != null && isTestSuiteName(call.getName()) && call.arguments().size() > 0) {
 						nestedDescribeMap.put(call.arguments().get(0), s);
 					}
 				}
@@ -167,8 +175,13 @@ public class ModuleContainer implements VariableDeclarationContainer {
 		this.nestedClassesDeclaredInCallbacks.add(new NestedClassDeclaredInCallback(nestedClass, callback));
 	}
 
+	//like the classes, the type aliases declared in the callbacks of the module statements, i.e., type UpdateQueryFn = ... declared in it('...', () => {...})
+	public void addTypeAliasDeclaredInCallback(UMLTypeAlias typeAlias, LambdaExpressionObject callback) {
+		this.typeAliasesDeclaredInCallbacks.add(new TypeAliasDeclaredInCallback(typeAlias, callback));
+	}
+
 	public boolean hasNestedClassesDeclaredInCallbacks() {
-		return !nestedClassesDeclaredInCallbacks.isEmpty();
+		return !nestedClassesDeclaredInCallbacks.isEmpty() || !typeAliasesDeclaredInCallbacks.isEmpty();
 	}
 
 	//typeDeclarations: the number of the type declarations of the file with each name, at any depth
@@ -182,6 +195,23 @@ public class ModuleContainer implements VariableDeclarationContainer {
 			}
 		}
 		nestedClassesDeclaredInCallbacks.clear();
+		for(TypeAliasDeclaredInCallback declared : typeAliasesDeclaredInCallbacks) {
+			if(typeDeclarations.getOrDefault(declared.typeAlias().getNonQualifiedName(), 0) == 1) {
+				typeAliases.add(declared.typeAlias());
+			}
+			else {
+				declared.callback().addTypeAlias(declared.typeAlias());
+			}
+		}
+		typeAliasesDeclaredInCallbacks.clear();
+	}
+
+	public void addTypeAlias(UMLTypeAlias typeAlias) {
+		this.typeAliases.add(typeAlias);
+	}
+
+	public List<UMLTypeAlias> getTypeAliases() {
+		return typeAliases;
 	}
 
 	public List<UMLClass> getNestedClasses() {

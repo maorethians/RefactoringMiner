@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,6 +21,7 @@ import gr.uom.java.xmi.PythonFileProcessor;
 import gr.uom.java.xmi.UMLClass;
 import gr.uom.java.xmi.UMLComment;
 import gr.uom.java.xmi.UMLCommentGroup;
+import gr.uom.java.xmi.ModuleContainer;
 import gr.uom.java.xmi.decomposition.AbstractCodeFragment;
 import gr.uom.java.xmi.decomposition.AbstractCodeMapping;
 import gr.uom.java.xmi.decomposition.CompositeStatementObject;
@@ -296,9 +298,62 @@ public class UMLCommentListDiff {
 			processRemainingComments(deletedComments, addedComments);
 		}
 		else {
+			//the groups whose identical lines are the most with each other, and with no other group, are modified versions of each other,
+			//i.e., // Use as: ... // const backend = createElectronFileInputBackend(electronRemote, 'save', { ... }); ... of compass 63036d30
+			for(UMLCommentGroup groupBefore : groupsBefore) {
+				UMLCommentGroup groupAfter = uniqueGroupWithMostIdenticalLines(groupBefore, groupsAfter, groupsAfterToBeRemoved);
+				if(groupAfter != null && uniqueGroupWithMostIdenticalLines(groupAfter, groupsBefore, groupsBeforeToBeRemoved) == groupBefore) {
+					UMLCommentListDiff diff = new UMLCommentListDiff(groupBefore, groupAfter);
+					for(Pair<UMLComment, UMLComment> pair : diff.getCommonComments()) {
+						commonComments.add(pair);
+						deletedComments.remove(pair.getLeft());
+						addedComments.remove(pair.getRight());
+					}
+					groupsBeforeToBeRemoved.add(groupBefore);
+					groupsAfterToBeRemoved.add(groupAfter);
+				}
+			}
 			this.deletedComments.addAll(deletedComments);
 			this.addedComments.addAll(addedComments);
 		}
+	}
+
+	//the group sharing the most identical non-blank lines with the group, or null when none or several groups share the most
+	private static UMLCommentGroup uniqueGroupWithMostIdenticalLines(UMLCommentGroup group, List<UMLCommentGroup> candidates, List<UMLCommentGroup> excluded) {
+		UMLCommentGroup best = null;
+		int bestCount = 0;
+		boolean tie = false;
+		for(UMLCommentGroup candidate : candidates) {
+			if(excluded.contains(candidate)) {
+				continue;
+			}
+			int count = identicalLines(group, candidate);
+			if(count > bestCount) {
+				best = candidate;
+				bestCount = count;
+				tie = false;
+			}
+			else if(count == bestCount && count > 0) {
+				tie = true;
+			}
+		}
+		return tie ? null : best;
+	}
+
+	private static int identicalLines(UMLCommentGroup group1, UMLCommentGroup group2) {
+		int count = 0;
+		for(UMLComment comment1 : group1.getGroup()) {
+			if(comment1.getText().isBlank()) {
+				continue;
+			}
+			for(UMLComment comment2 : group2.getGroup()) {
+				if(comment1.getText().equals(comment2.getText())) {
+					count++;
+					break;
+				}
+			}
+		}
+		return count;
 	}
 
 	private void matchGroupsWithSameText(List<UMLCommentGroup> groupsBefore, List<UMLCommentGroup> groupsAfter,
@@ -491,7 +546,11 @@ public class UMLCommentListDiff {
 	//may be mapped by another such mapper
 	private boolean isCommentNestedInNonMappedStatement(UMLComment comment, boolean before) {
 		if(operationBodyMapper != null && !operationBodyMapper.isMoveCode() && !sharesBodyWithParentMapper(before)) {
-			List<AbstractCodeFragment> nonMappedLeaves = before ? operationBodyMapper.getNonMappedLeavesT1() : operationBodyMapper.getNonMappedLeavesT2();
+			List<AbstractCodeFragment> nonMappedLeaves = new ArrayList<>(before ? operationBodyMapper.getNonMappedLeavesT1() : operationBodyMapper.getNonMappedLeavesT2());
+			//the comments of the test callbacks are matched by the comment diff of the module, while their statements are matched by the callback mappers
+			if(operationBodyMapper.getContainer1() instanceof ModuleContainer && operationBodyMapper.getContainer2() instanceof ModuleContainer) {
+				collectNonMappedLeavesOfLambdaMappers(operationBodyMapper, before, nonMappedLeaves, Collections.newSetFromMap(new IdentityHashMap<>()));
+			}
 			for(AbstractCodeFragment leaf : nonMappedLeaves) {
 				if(withinLines(List.of(comment), leaf.getLocationInfo())) {
 					return true;
@@ -499,6 +558,19 @@ public class UMLCommentListDiff {
 			}
 		}
 		return false;
+	}
+
+	private static void collectNonMappedLeavesOfLambdaMappers(UMLOperationBodyMapper mapper, boolean before, List<AbstractCodeFragment> nonMappedLeaves, Set<UMLOperationBodyMapper> visited) {
+		List<UMLOperationBodyMapper> lambdaMappers = new ArrayList<>(mapper.getLambdaMappers());
+		for(AbstractCodeMapping mapping : mapper.getMappings()) {
+			lambdaMappers.addAll(mapping.getLambdaMappers());
+		}
+		for(UMLOperationBodyMapper lambdaMapper : lambdaMappers) {
+			if(visited.add(lambdaMapper)) {
+				nonMappedLeaves.addAll(before ? lambdaMapper.getNonMappedLeavesT1() : lambdaMapper.getNonMappedLeavesT2());
+				collectNonMappedLeavesOfLambdaMappers(lambdaMapper, before, nonMappedLeaves, visited);
+			}
+		}
 	}
 
 	private boolean sharesBodyWithParentMapper(boolean before) {
@@ -1276,20 +1348,37 @@ public class UMLCommentListDiff {
 		return matchLengths;
 	}
 
+	private static boolean onlyPunctuation(List<String> tokens) {
+		for(String token : tokens) {
+			for(int i=0; i<token.length(); i++) {
+				if(Character.isLetterOrDigit(token.charAt(i))) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
 	private List<String> containsAnySubSequence(List<String> list, List<String> longestSubSequence) {
 		if(list.size() > 1 && Collections.indexOfSubList(longestSubSequence, list) != -1)
 			return longestSubSequence;
-		for(int i=longestSubSequence.size(); i>1; i--) {
+		if(Collections.indexOfSubList(list, longestSubSequence) != -1) {
+			return longestSubSequence;
+		}
+		//a piece of the subsequence continued in the next or previous comment, i.e., a prefix of the subsequence ending the comment or a suffix of the subsequence starting it,
+		//while a piece found in the middle of the comment is unrelated to the subsequence, i.e., planning session of PlanningSessionView @description A planning session in Abandon Planning Session @description Abandon a planning session
+		//(NikolAI pull request 271 frontend/packages/api-client/src/schema.d.ts L1572 -> R530, besides R1659)
+		for(int i=longestSubSequence.size()-1; i>1; i--) {
 			List<String> subList = longestSubSequence.subList(0,i);
-			int index = Collections.indexOfSubList(list, subList);
-			if(index != -1) {
+			int index = Collections.lastIndexOfSubList(list, subList);
+			if(index != -1 && onlyPunctuation(list.subList(index + i, list.size()))) {
 				return subList;
 			}
 		}
-		for(int i=0; i<longestSubSequence.size(); i++) {
+		for(int i=1; i<longestSubSequence.size()-1; i++) {
 			List<String> subList = longestSubSequence.subList(i,longestSubSequence.size());
 			int index = Collections.indexOfSubList(list, subList);
-			if(index != -1) {
+			if(index != -1 && onlyPunctuation(list.subList(0, index))) {
 				return subList;
 			}
 		}

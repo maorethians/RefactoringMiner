@@ -31,9 +31,21 @@ public class Constants {
 
     public boolean isMethod(String treeType) {
         return isNamedMethod(treeType) || treeType.equals(SECONDARY_CONSTRUCTOR) || treeType.equals(LEXICAL_DECLARATION) ||
-                treeType.equals(METHOD_SIGNATURE) || treeType.equals(FUNCTION_SIGNATURE) || treeType.equals(PAIR) ||
-                treeType.equals(FUNCTION_EXPRESSION) || treeType.equals(VARIABLE_DECLARATION) || treeType.equals(POINTER_DECLARATOR) ||
-                treeType.equals(FRIEND_DECLARATION) || treeType.equals(INIT_DECLARATOR) || treeType.equals(PUBLIC_FIELD_DEFINITION);
+                isMethodSignature(treeType) || treeType.equals(FUNCTION_SIGNATURE) || treeType.equals(PAIR) ||
+                isFunctionExpression(treeType) || treeType.equals(VARIABLE_DECLARATION) || treeType.equals(POINTER_DECLARATOR) ||
+                treeType.equals(FRIEND_DECLARATION) || treeType.equals(INIT_DECLARATOR) || isFieldDefinition(treeType);
+    }
+
+    //the methods without a body of the classes and interfaces, i.e., public abstract read(query: ReadOptions): T | null;,
+    //and the call and construct signatures of the interfaces, i.e., (error: ErrorResponse): void;
+    public boolean isMethodSignature(String treeType) {
+        return treeType.equals(METHOD_SIGNATURE) || treeType.equals(ABSTRACT_METHOD_SIGNATURE) ||
+                treeType.equals(CALL_SIGNATURE) || treeType.equals(CONSTRUCT_SIGNATURE);
+    }
+
+    //function () {...} and function* () {...}, i.e., the methods of the object literals
+    public boolean isFunctionExpression(String treeType) {
+        return treeType.equals(FUNCTION_EXPRESSION) || treeType.equals(GENERATOR_FUNCTION);
     }
 
     // TODO: FUNCTION_EXPRESSION may have a name, or it may be assigned to a variable which can act as a name (VARIABLE_DECLARATION)
@@ -175,7 +187,7 @@ public class Constants {
 			PACKAGE_DECLARATION = "";
 			FIELD_DECLARATION = "";
 			MODIFIER = "";
-			INITIALIZER = "";
+			INITIALIZER = "class_static_block";
 			CONSTRUCTOR_INVOCATION = "";
 			ENUM_DECLARATION = "enum_declaration";
 			ANNOTATION_TYPE_DECLARATION = "class_declaration";
@@ -473,6 +485,8 @@ public class Constants {
     public final String KEYWORD_ARGUMENT = "keyword_argument";
     public final String KEYWORD_IDENTIFIER = "keyword_identifier";
     public final String TUPLE_PATTERN = "tuple_pattern";
+    public final String TUPLE = "tuple";
+    public final String TYPE_PARAMETER = "type_parameter";
 
     //Kotlin Specific
     public final String FUNCTION_BODY = "function_body";
@@ -527,6 +541,9 @@ public class Constants {
     public final String INDEXING_SUFFIX = "indexing_suffix";
     public final String INTEGER_LITERAL = "integer_literal";
     public final String FLOAT_LITERAL = "real_literal";
+    public final String HEX_LITERAL = "hex_literal";
+    //the Kotlin infix function call, i.e., b and 0x80
+    public final String INFIX_FUNCTION_EXPRESSION = "infix_expression";
     public final String VARIABLE_DECLARATION = "variable_declaration";
     public final String CLASS_MODIFIER = "class_modifier";
     public final String AS_EXPRESSION = "as_expression";
@@ -564,6 +581,8 @@ public class Constants {
     public final String STATEMENT_BLOCK = "statement_block";
     public final String OPENING_CURLY_BRACE = "{";
     public final String CLOSING_CURLY_BRACE = "}";
+    public final String OPENING_SQUARE_BRACKET = "[";
+    public final String CLOSING_SQUARE_BRACKET = "]";
     public final String OPENING_PARENTHESIS = "(";
     public final String CLOSING_PARENTHESIS = ")";
     public final String OF_KEYWORD = "of";
@@ -588,6 +607,7 @@ public class Constants {
     public final String COMMA = ",";
     public final String TYPE_ANNOTATION = "type_annotation";
     public final String TYPE_PREDICATE_ANNOTATION = "type_predicate_annotation";
+    public final String ASSERTS_ANNOTATION = "asserts_annotation";
     public final String CATCH_KEYWORD = "catch";
     public final String VARIABLE_DECLARATOR = "variable_declarator";
     public final String EXPORT_KEYWORD = "export";
@@ -604,6 +624,7 @@ public class Constants {
     public final String OBJECT_TYPE = "object_type";
     public final String PROPERTY_SIGNATURE = "property_signature";
     public final String PROPERTY_IDENTIFIER = "property_identifier";
+    public final String COMPUTED_PROPERTY_NAME = "computed_property_name";
     public final String PRIVATE_PROPERTY_IDENTIFIER = "private_property_identifier";
     public final String INTERSECTION_TYPE = "intersection_type";
     public final String UNION_TYPE = "union_type";
@@ -620,6 +641,12 @@ public class Constants {
     public final String METHOD_DEFINITION = "method_definition";
     public final String ACCESSIBILITY_MODIFIER = "accessibility_modifier";
     public final String PUBLIC_FIELD_DEFINITION = "public_field_definition";
+    public final String FIELD_DEFINITION = "field_definition";
+
+    //the class fields of TypeScript (public_field_definition) and JavaScript (field_definition), i.e., static getA = () => this;
+    public boolean isFieldDefinition(String treeType) {
+        return treeType.equals(PUBLIC_FIELD_DEFINITION) || treeType.equals(FIELD_DEFINITION);
+    }
     public final String OBJECT_PATTERN = "object_pattern";
     public final String IMPLEMENTS_CLAUSE = "implements_clause";
     public final String IMPLEMENTS_KEYWORD = "implements";
@@ -636,6 +663,9 @@ public class Constants {
     public final String EXTENDS_KEYWORD = "extends";
     public final String MEMBER_EXPRESSION = "member_expression";
     public final String METHOD_SIGNATURE = "method_signature";
+    public final String ABSTRACT_METHOD_SIGNATURE = "abstract_method_signature";
+    public final String CALL_SIGNATURE = "call_signature";
+    public final String CONSTRUCT_SIGNATURE = "construct_signature";
     public final String FUNCTION_SIGNATURE = "function_signature";
     public final String OPTIONAL_KEYWORD = "?";
     public final String UNION = "|";
@@ -657,6 +687,7 @@ public class Constants {
     public final String SHORTHAND_PROPERTY_IDENTIFIER = "shorthand_property_identifier";
     public final String PAIR = "pair";
     public final String FUNCTION_EXPRESSION = "function_expression";
+    public final String GENERATOR_FUNCTION = "generator_function";
     public final String ASSIGNMENT_EXPRESSION = "assignment_expression";
     public final String UPDATE_EXPRESSION = "update_expression";
     public final String SPREAD_ELEMENT = "spread_element";
@@ -701,6 +732,8 @@ public class Constants {
     public final String REFERENCE = "&";
     public final String TEMPLATE_KEYWORD = "template";
     public final String TEMPLATE_PARAMETER_LIST = "template_parameter_list";
+    public final String REQUIRES_CLAUSE = "requires_clause";
+    public final String CONCEPT_DEFINITION = "concept_definition";
     public final String EXPLICIT_FUNCTION_SPECIFIER = "explicit_function_specifier";
     public final String BASE_CLASS_CLAUSE = "base_class_clause";
     public final String DESTRUCTOR_NAME = "destructor_name";

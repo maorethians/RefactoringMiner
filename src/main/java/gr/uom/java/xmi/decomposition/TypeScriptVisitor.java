@@ -1,6 +1,7 @@
 package gr.uom.java.xmi.decomposition;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -9,6 +10,7 @@ import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstConstructor;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstKeyValueProp;
 import com.caoccao.javet.swc4j.ast.enums.Swc4jAstBinaryOp;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.javet.swc4j.ast.expr.Swc4jAstIdentName;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstAssignExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstBinExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstCallExpr;
@@ -16,6 +18,7 @@ import com.caoccao.javet.swc4j.ast.expr.Swc4jAstCondExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstFnExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstIdent;
+import com.caoccao.javet.swc4j.ast.expr.Swc4jAstClassExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstNewExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstParenExpr;
@@ -158,9 +161,52 @@ public class TypeScriptVisitor extends Swc4jAstVisitor {
 				memberExpr.getParent() instanceof Swc4jAstCallExpr call && call.getCallee() == memberExpr;
 		if(node.getParent() instanceof Swc4jAstMemberExpr && !callee) {
 			LeafExpression varDeclarator = new LeafExpression(sourceFolder, filePath, node.getParent(), CodeElementType.SIMPLE_NAME, container, fileContent);
-			variables.add(varDeclarator);
+			addVariable(varDeclarator);
 		}
 		return super.visitThisExpr(node);
+	}
+
+	//a member expression inside another member expression is already added by visitMemberExpr, i.e., this.field in this.field.bar()
+	private void addVariable(LeafExpression variable) {
+		if(!variables.contains(variable)) {
+			variables.add(variable);
+		}
+	}
+
+	//a class referenced as a value, unlike the callee of new C() or C() and the name of the class declaration
+	private static boolean classUsedAsValue(Swc4jAstIdent node) {
+		ISwc4jAst parent = node.getParent();
+		if(parent instanceof Swc4jAstNewExpr newExpr && newExpr.getCallee() == node) {
+			return false;
+		}
+		if(parent instanceof Swc4jAstCallExpr call && call.getCallee() == node) {
+			return false;
+		}
+		return !(parent instanceof com.caoccao.javet.swc4j.ast.stmt.Swc4jAstClassDecl) && !(parent instanceof Swc4jAstClassExpr);
+	}
+
+	//the classes of the module declared before the statement, i.e., class Foo {...} before expect(Foo.foo).toBe(42);
+	private boolean declaredClass(String name) {
+		List<UMLClass> classes = !typeDeclarations.isEmpty() ? typeDeclarations : container instanceof ModuleContainer module ? module.getNestedClasses() : Collections.emptyList();
+		for(UMLClass typeDeclaration : classes) {
+			if(typeDeclaration.getNonQualifiedName().equals(name) && !typeDeclaration.isObject()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static final Set<String> TYPESCRIPT_PRIMITIVE_TYPES = Set.of("Inferred", "string", "number", "boolean", "bigint", "symbol", "any", "unknown", "object", "void", "never", "undefined", "null");
+
+	//the variable is declared with a type reference, i.e., action: IsColumnstoreAction, unlike a variable of an inferred, primitive or array type
+	private boolean declaredWithTypeReference(String variable) {
+		for(VariableDeclaration declaration : activeVariableDeclarations.get(variable)) {
+			gr.uom.java.xmi.UMLType type = declaration.getType();
+			if(type != null && !TYPESCRIPT_PRIMITIVE_TYPES.contains(type.getClassType()) && type.getArrayDimension() == 0) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	public Swc4jAstVisitorResponse visitIdent(Swc4jAstIdent node) {
@@ -172,8 +218,25 @@ public class TypeScriptVisitor extends Swc4jAstVisitor {
 			variables.add(name);
 			if(node.getParent() instanceof Swc4jAstMemberExpr && !(node.getParent().getParent() instanceof Swc4jAstCallExpr)) {
 				LeafExpression memberExpr = new LeafExpression(sourceFolder, filePath, node.getParent(), CodeElementType.SIMPLE_NAME, container, fileContent);
-				variables.add(memberExpr);
+				addVariable(memberExpr);
+				//the name of the property of a variable declared with a type reference, like the name of a field access in Java, i.e., isColumnstore in return action.isColumnstore
+				//for action: IsColumnstoreAction, replaced by hasColumnstoreProjection when the property is renamed (compass 5f1e7cdb is-columnstore.ts)
+				if(((Swc4jAstMemberExpr)node.getParent()).getProp() instanceof Swc4jAstIdentName propName && declaredWithTypeReference(identifier)) {
+					LeafExpression property = new LeafExpression(sourceFolder, filePath, propName, CodeElementType.SIMPLE_NAME, container, fileContent);
+					variables.add(property);
+				}
 			}
+		}
+		else if(declaredClass(identifier) && classUsedAsValue(node)) {
+			//a class used as a value is like a variable, i.e., Foo in Foo.foo, which can be extracted to a variable (const oldFoo = Foo;),
+			//or C in [C, C] and _class = C, where babel extracts C to _class (babel 3caeeb18)
+			LeafExpression name = new LeafExpression(sourceFolder, filePath, node, CodeElementType.SIMPLE_NAME, container, fileContent);
+			variables.add(name);
+		}
+		else if(node.getParent() instanceof Swc4jAstMemberExpr receiver && receiver.getObj() == node) {
+			//a receiver not declared in the file is a variable, like a simple name in Java, i.e., client in client.query() for import { client } or the global console in console.log()
+			LeafExpression name = new LeafExpression(sourceFolder, filePath, node, CodeElementType.SIMPLE_NAME, container, fileContent);
+			variables.add(name);
 		}
 		else if(node.getParent() instanceof Swc4jAstExprOrSpread expr && expr.getParent() instanceof Swc4jAstCallExpr call && call.getArgs().contains(expr)) {
 			//identifier is argument of call
@@ -352,6 +415,14 @@ public class TypeScriptVisitor extends Swc4jAstVisitor {
 			stringLiterals.add(literal);
 		}
 		return super.visitTpl(node);
+	}
+
+	//a class expression is an anonymous class of the statement, like an object literal
+	public Swc4jAstVisitorResponse visitClassExpr(Swc4jAstClassExpr node) {
+		TypeScriptOperationBody.createAnonymousClass(node, sourceFolder, filePath, container, activeVariableDeclarations, fileContent, typeDeclarations);
+		AnonymousClassDeclarationObject anonymousClass = new AnonymousClassDeclarationObject(sourceFolder, filePath, node, fileContent);
+		anonymousClassDeclarations.add(anonymousClass);
+		return super.visitClassExpr(node);
 	}
 
 	public Swc4jAstVisitorResponse visitObjectLit(Swc4jAstObjectLit node) {

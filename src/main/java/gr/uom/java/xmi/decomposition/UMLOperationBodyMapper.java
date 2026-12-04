@@ -7,10 +7,12 @@ import gr.uom.java.xmi.UMLComment;
 import gr.uom.java.xmi.UMLInitializer;
 import gr.uom.java.xmi.UMLOperation;
 import gr.uom.java.xmi.UMLType;
+import gr.uom.java.xmi.UMLTypeAlias;
 import gr.uom.java.xmi.VariableDeclarationContainer;
 import gr.uom.java.xmi.Constants;
 import gr.uom.java.xmi.LeafType;
 import gr.uom.java.xmi.ListCompositeType;
+import gr.uom.java.xmi.LocationInfo;
 import gr.uom.java.xmi.LocationInfo.CodeElementType;
 import gr.uom.java.xmi.ModuleContainer;
 import gr.uom.java.xmi.UMLAbstractClass;
@@ -31,6 +33,7 @@ import gr.uom.java.xmi.decomposition.replacement.MethodInvocationReplacement;
 import gr.uom.java.xmi.decomposition.replacement.ClassInstanceCreationWithMethodInvocationReplacement;
 import gr.uom.java.xmi.decomposition.replacement.Replacement;
 import gr.uom.java.xmi.decomposition.replacement.Replacement.ReplacementType;
+import gr.uom.java.xmi.diff.ParameterizeTestRefactoring;
 import gr.uom.java.xmi.diff.UMLAnonymousClassDiff;
 import gr.uom.java.xmi.diff.UMLClassBaseDiff;
 import gr.uom.java.xmi.diff.AddParameterRefactoring;
@@ -71,9 +74,13 @@ import gr.uom.java.xmi.diff.UMLModelDiff;
 import gr.uom.java.xmi.diff.UMLOperationDiff;
 import gr.uom.java.xmi.diff.UMLParameterDiff;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -89,6 +96,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
 import java.util.function.BiFunction;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.apache.commons.io.FilenameUtils;
@@ -146,6 +154,8 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 	//the mappers of the functions declared in the callbacks of matched test suites and tests, i.e., function Parent() {...} in it('...', () => {...})
 	private List<UMLOperationBodyMapper> nestedOperationMappers = List.of();
 	private List<gr.uom.java.xmi.diff.UMLClassDiff> nestedClassDiffs = List.of();
+	//the type aliases declared in the matched functions or test callbacks, i.e., type Step = ... declared in a TypeScript function
+	private gr.uom.java.xmi.diff.UMLTypeAliasListDiff typeAliasListDiff;
 	private boolean identicalLambdaBodyMapper;
 	private boolean moveCode;
 	private Map<String, String> renamedParameters;
@@ -272,6 +282,11 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 	}
 
 	public UMLOperationBodyMapper(VariableDeclarationContainer removedOperation, UMLOperationBodyMapper mapper2, UMLAbstractClassDiff classDiff) throws RefactoringMinerTimedOutException {
+		this(removedOperation, mapper2, classDiff, f -> false);
+	}
+
+	//the statements of mapper2 for which excluded2 holds are not matched, i.e., the statements declaring a class moved from another file
+	public UMLOperationBodyMapper(VariableDeclarationContainer removedOperation, UMLOperationBodyMapper mapper2, UMLAbstractClassDiff classDiff, Predicate<AbstractCodeFragment> excluded2) throws RefactoringMinerTimedOutException {
 		this.classDiff = classDiff;
 		this.modelDiff = classDiff != null ? classDiff.getModelDiff() : null;
 		this.container1 = removedOperation;
@@ -287,17 +302,25 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 		this.parameterNameList2 = container2.getParameterNameList();
 		this.moveCode = true;
 		OperationBody body1 = removedOperation.getBody();
-		if(body1 != null) {
-			List<AbstractCodeFragment> leaves1 = new ArrayList<>(body1.getCompositeStatement().getLeaves());
+		//the top-level statements of a deleted module, which has no body
+		ModuleContainer module1 = removedOperation instanceof ModuleContainer m ? m : null;
+		if(body1 != null || module1 != null) {
+			List<AbstractCodeFragment> leaves1 = new ArrayList<>(body1 != null ? body1.getCompositeStatement().getLeaves() : module1.getLeaves());
 			List<AbstractCodeFragment> leaves2 = new ArrayList<>(mapper2.getNonMappedLeavesT2());
-			List<CompositeStatementObject> innerNodes1 = new ArrayList<>(body1.getCompositeStatement().getInnerNodes());
+			List<CompositeStatementObject> innerNodes1 = new ArrayList<>(body1 != null ? body1.getCompositeStatement().getInnerNodes() : module1.getInnerNodes());
 			List<CompositeStatementObject> innerNodes2 = new ArrayList<>(mapper2.getNonMappedInnerNodesT2());
+			List<AbstractCodeFragment> excludedLeaves2 = leaves2.stream().filter(excluded2).toList();
+			List<CompositeStatementObject> excludedInnerNodes2 = innerNodes2.stream().filter(excluded2).toList();
+			leaves2.removeAll(excludedLeaves2);
+			innerNodes2.removeAll(excludedInnerNodes2);
 			processLeaves(leaves1, leaves2, new LinkedHashMap<String, String>(), false);
 			processInnerNodes(innerNodes1, innerNodes2, leaves1, leaves2, new LinkedHashMap<String, String>(), false, false);
 			updateNonMappedLeavesT1(leaves1);
 			updateNonMappedLeavesT2(leaves2);
+			nonMappedLeavesT2.addAll(excludedLeaves2);
 			nonMappedInnerNodesT1.addAll(innerNodes1);
 			nonMappedInnerNodesT2.addAll(innerNodes2);
+			nonMappedInnerNodesT2.addAll(excludedInnerNodes2);
 			if(mapper2.commentListDiff != null) {
 				checkUnmatchedStatementsBeingCommented(container1.getComments(), mapper2.commentListDiff.getAddedComments());
 				this.commentListDiff = new UMLCommentListDiff(container1.getComments(), mapper2.commentListDiff.getAddedComments(), this);
@@ -792,6 +815,16 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 				if(lambdaFragment != null) {
 					expandAnonymousAndLambdas(lambdaFragment, leaves2, innerNodes2, new LinkedHashSet<>(), new LinkedHashSet<>(), anonymousClassList2(), codeFragmentOperationMap2, operation2, true);
 				}
+			}
+			//the body became the body of the only lambda of the other side, i.e., { const listeners = []; return {...}; } -> { return () => { const listeners = []; return {...}; }; }
+			//of compass 63036d30 createElectronFileInputBackend, whose anonymous classes are in the lambda
+			else if(leaves2.size() == 1 && innerNodes2.isEmpty() && lambdasWithBody2 == 1 && anonymous2.size() == 0 && anonymous1.size() > 0 && nestedAnonymous2.size() >= anonymous1.size() &&
+					leaves2.get(0).getLambdas().size() == 1 && leaves2.get(0).getLambdas().get(0).getBody() != null) {
+				expandAnonymousAndLambdas(leaves2.get(0), leaves2, innerNodes2, new LinkedHashSet<>(), new LinkedHashSet<>(), anonymousClassList2(), codeFragmentOperationMap2, operation2, true);
+			}
+			else if(leaves1.size() == 1 && innerNodes1.isEmpty() && lambdasWithBody1 == 1 && anonymous1.size() == 0 && anonymous2.size() > 0 && nestedAnonymous1.size() >= anonymous2.size() &&
+					leaves1.get(0).getLambdas().size() == 1 && leaves1.get(0).getLambdas().get(0).getBody() != null) {
+				expandAnonymousAndLambdas(leaves1.get(0), leaves1, innerNodes1, new LinkedHashSet<>(), new LinkedHashSet<>(), anonymousClassList1(), codeFragmentOperationMap1, operation1, true);
 			}
 			else if(anonymous1.size() != anonymous2.size() && nestedAnonymous1.size() != nestedAnonymous2.size()) {
 				if(lambdas1.size() + nestedLambdas1.size() > lambdas2.size() + nestedLambdas2.size()) {
@@ -1691,10 +1724,18 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 			}
 			else if(anonymousClassList1.size() < anonymousClassList2.size() &&
 					allAnonymousClassDeclarations1.size() < anonymousClassList1.size() && allAnonymousClassDeclarations2.size() < anonymousClassList2.size()) {
+				Set<UMLAnonymousClass> matched1 = new HashSet<>();
+				Set<UMLAnonymousClass> matched2 = new HashSet<>();
+				collectMatchedAnonymousClasses(matched1, matched2);
 				for(int i=0; i<anonymousClassList1.size(); i++) {
 					UMLAnonymousClass anonymousClass1 = anonymousClassList1.get(i);
-					for(int j=0; j<anonymousClassList2.size(); j++) {
-						UMLAnonymousClass anonymousClass2 = anonymousClassList2.get(j);
+					if(matched1.contains(anonymousClass1)) {
+						continue;
+					}
+					for(UMLAnonymousClass anonymousClass2 : preferInsideMappedStatements(anonymousClass1, anonymousClassList2, true)) {
+						if(matched1.contains(anonymousClass1) || matched2.contains(anonymousClass2)) {
+							continue;
+						}
 						if(containsAnonymousClassDeclarationObjectForAnonymous(allAnonymousClassDeclarations1, anonymousClass1) ||
 								containsAnonymousClassDeclarationObjectForAnonymous(allAnonymousClassDeclarations2, anonymousClass2)) {
 							continue;
@@ -1717,6 +1758,8 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 							if(matchedOperationMappers.size() > 0 || anonymousClassDiff.getCommonAtrributes().size() > 0) {
 								this.refactorings.addAll(anonymousClassDiff.getRefactorings());
 								this.anonymousClassDiffs.add(anonymousClassDiff);
+								matched1.add(anonymousClass1);
+								matched2.add(anonymousClass2);
 								if(classDiff != null) {
 									classDiff.anonymousClassesMatched(anonymousClass1, anonymousClass2);
 								}
@@ -1730,10 +1773,18 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 			}
 			else if(anonymousClassList1.size() > anonymousClassList2.size() &&
 					allAnonymousClassDeclarations1.size() < anonymousClassList1.size() && allAnonymousClassDeclarations2.size() < anonymousClassList2.size()) {
+				Set<UMLAnonymousClass> matched1 = new HashSet<>();
+				Set<UMLAnonymousClass> matched2 = new HashSet<>();
+				collectMatchedAnonymousClasses(matched1, matched2);
 				for(int j=0; j<anonymousClassList2.size(); j++) {
 					UMLAnonymousClass anonymousClass2 = anonymousClassList2.get(j);
-					for(int i=0; i<anonymousClassList1.size(); i++) {
-						UMLAnonymousClass anonymousClass1 = anonymousClassList1.get(i);
+					if(matched2.contains(anonymousClass2)) {
+						continue;
+					}
+					for(UMLAnonymousClass anonymousClass1 : preferInsideMappedStatements(anonymousClass2, anonymousClassList1, false)) {
+						if(matched1.contains(anonymousClass1) || matched2.contains(anonymousClass2)) {
+							continue;
+						}
 						if(containsAnonymousClassDeclarationObjectForAnonymous(allAnonymousClassDeclarations1, anonymousClass1) ||
 								containsAnonymousClassDeclarationObjectForAnonymous(allAnonymousClassDeclarations2, anonymousClass2)) {
 							continue;
@@ -1756,6 +1807,8 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 							if(matchedOperationMappers.size() > 0 || anonymousClassDiff.getCommonAtrributes().size() > 0) {
 								this.refactorings.addAll(anonymousClassDiff.getRefactorings());
 								this.anonymousClassDiffs.add(anonymousClassDiff);
+								matched1.add(anonymousClass1);
+								matched2.add(anonymousClass2);
 								if(classDiff != null) {
 									classDiff.anonymousClassesMatched(anonymousClass1, anonymousClass2);
 								}
@@ -1768,6 +1821,39 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 				}
 			}
 		}
+	}
+
+	//the anonymous classes already matched by this mapper, i.e., through the mapped statements declaring them, are not matched again by their names
+	private void collectMatchedAnonymousClasses(Set<UMLAnonymousClass> matched1, Set<UMLAnonymousClass> matched2) {
+		for(UMLAnonymousClassDiff anonymousClassDiff : this.anonymousClassDiffs) {
+			matched1.add((UMLAnonymousClass)anonymousClassDiff.getOriginalClass());
+			matched2.add((UMLAnonymousClass)anonymousClassDiff.getNextClass());
+		}
+	}
+
+	//the same-named anonymous classes declared in the statement mapped with the statement declaring the anonymous class come first,
+	//i.e., the object literals of the same test, when several tests declare object literals with the same name
+	private List<UMLAnonymousClass> preferInsideMappedStatements(UMLAnonymousClass anonymousClass, List<UMLAnonymousClass> candidates, boolean anonymousClassIsBefore) {
+		List<UMLAnonymousClass> inside = new ArrayList<>();
+		List<UMLAnonymousClass> others = new ArrayList<>();
+		for(UMLAnonymousClass candidate : candidates) {
+			UMLAnonymousClass anonymousClass1 = anonymousClassIsBefore ? anonymousClass : candidate;
+			UMLAnonymousClass anonymousClass2 = anonymousClassIsBefore ? candidate : anonymousClass;
+			boolean found = false;
+			for(AbstractCodeMapping mapping : mappings) {
+				if(mapping.getFragment1().getLocationInfo().subsumes(anonymousClass1.getLocationInfo()) &&
+						mapping.getFragment2().getLocationInfo().subsumes(anonymousClass2.getLocationInfo())) {
+					found = true;
+					break;
+				}
+			}
+			if(found)
+				inside.add(candidate);
+			else
+				others.add(candidate);
+		}
+		inside.addAll(others);
+		return inside;
 	}
 
 	private boolean containsAnonymousClassDeclarationObjectForAnonymous(List<AnonymousClassDeclarationObject> list, UMLAnonymousClass anonymousClass) {
@@ -2712,15 +2798,16 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 			}
 			collectMatchedComments(this, matchedComments);
 			if(modelDiff != null) {
-				//the classes of the module can be common, moved, or renamed (e.g., when the file is renamed)
+				//the classes of the module can be common, moved, or renamed (e.g., when the file is renamed),
+				//or moved from or to another file, i.e., an object literal of a deleted file merged into this file
 				List<UMLClassBaseDiff> classDiffs = new ArrayList<UMLClassBaseDiff>();
 				classDiffs.addAll(modelDiff.getCommonClassDiffList());
 				classDiffs.addAll(modelDiff.getClassMoveDiffList());
 				classDiffs.addAll(modelDiff.getInnerClassMoveDiffList());
 				classDiffs.addAll(modelDiff.getClassRenameDiffList());
 				for(UMLClassBaseDiff nestedClassDiff : classDiffs) {
-					if(nestedClassDiff != classDiff && nestedClassDiff.getOriginalClass().getSourceFile().equals(container1.getLocationInfo().getFilePath()) &&
-							nestedClassDiff.getNextClass().getSourceFile().equals(container2.getLocationInfo().getFilePath())) {
+					if(nestedClassDiff != classDiff && (nestedClassDiff.getOriginalClass().getSourceFile().equals(container1.getLocationInfo().getFilePath()) ||
+							nestedClassDiff.getNextClass().getSourceFile().equals(container2.getLocationInfo().getFilePath()))) {
 						collectMatchedComments(nestedClassDiff, matchedComments);
 					}
 				}
@@ -2798,6 +2885,23 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 		this.nestedClassDiffs = nestedClassDiffs;
 	}
 
+	public Optional<gr.uom.java.xmi.diff.UMLTypeAliasListDiff> getTypeAliasListDiff() {
+		return Optional.ofNullable(typeAliasListDiff);
+	}
+
+	//pairs the type aliases declared in the two bodies, and reports the renamed ones whose aliased type is the same
+	public void diffTypeAliases(List<UMLTypeAlias> typeAliases1, List<UMLTypeAlias> typeAliases2) {
+		if(typeAliases1.isEmpty() && typeAliases2.isEmpty()) {
+			return;
+		}
+		this.typeAliasListDiff = new gr.uom.java.xmi.diff.UMLTypeAliasListDiff(typeAliases1, typeAliases2);
+		for(gr.uom.java.xmi.diff.UMLTypeAliasDiff typeAliasDiff : typeAliasListDiff.getTypeAliasDiffs()) {
+			if(typeAliasDiff.isNameChanged() && !typeAliasDiff.isTypeChanged()) {
+				refactorings.add(new gr.uom.java.xmi.diff.RenameTypeAliasRefactoring(typeAliasDiff.getRemovedTypeAlias(), typeAliasDiff.getAddedTypeAlias()));
+			}
+		}
+	}
+
 	//the comments of the tests are matched by the comment diff of the module
 	void clearCommentListDiff() {
 		this.commentListDiff = new UMLCommentListDiff();
@@ -2833,6 +2937,14 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 
 	protected UMLOperationBodyMapper(LambdaExpressionObject lambda1, LambdaExpressionObject lambda2, UMLOperationBodyMapper parentMapper) throws RefactoringMinerTimedOutException {
 		this(lambda1, lambda2, parentMapper, false);
+	}
+
+	//a mapper of two callbacks only to compare them, i.e., the callbacks of two tests that may be renamed, whose anonymous class diffs are not added to this mapper
+	UMLOperationBodyMapper callbackMapperForComparison(LambdaExpressionObject lambda1, LambdaExpressionObject lambda2) throws RefactoringMinerTimedOutException {
+		Set<UMLAnonymousClassDiff> anonymousClassDiffsBefore = new LinkedHashSet<>(anonymousClassDiffs);
+		UMLOperationBodyMapper callbackMapper = new UMLOperationBodyMapper(lambda1, lambda2, this, false);
+		anonymousClassDiffs.retainAll(anonymousClassDiffsBefore);
+		return callbackMapper;
 	}
 
 	//testCallback: the lambdas are the callbacks of a test it('...', () => {...}), i.e., the bodies of the test, matched as the bodies of operations
@@ -2920,6 +3032,14 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 
 	void processCompositeStatements(List<AbstractCodeFragment> leaves1, List<AbstractCodeFragment> leaves2, List<CompositeStatementObject> innerNodes1, List<CompositeStatementObject> innerNodes2)
 			throws RefactoringMinerTimedOutException {
+		//the bodies of the callbacks whose calls are removed from (or added to) the test, i.e., await waitFor(() => {...}) replaced with its statements,
+		//which are matched after the statements of the test, so that the statements of the test keep their identical counterparts
+		Set<AbstractCodeFragment> callbackLeaves1 = new LinkedHashSet<>(), callbackLeaves2 = new LinkedHashSet<>();
+		Set<CompositeStatementObject> callbackInnerNodes1 = new LinkedHashSet<>(), callbackInnerNodes2 = new LinkedHashSet<>();
+		if(testCallbackMapper) {
+			expandCallbacksOfRemovedCalls(leaves1, innerNodes1, leaves2, callbackLeaves1, callbackInnerNodes1, anonymousClassList1(), codeFragmentOperationMap1, container1);
+			expandCallbacksOfRemovedCalls(leaves2, innerNodes2, leaves1, callbackLeaves2, callbackInnerNodes2, anonymousClassList2(), codeFragmentOperationMap2, container2);
+		}
 		Set<AbstractCodeFragment> streamAPIStatements1 = StreamAPIMatcher.statementsWithStreamAPICalls(leaves1, LANG1);
 		Set<AbstractCodeFragment> streamAPIStatements2 = StreamAPIMatcher.statementsWithStreamAPICalls(leaves2, LANG2);
 		if(streamAPIStatements1.size() == 0 && streamAPIStatements2.size() > 0) {
@@ -2951,6 +3071,42 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 		else if(streamAPIStatements1.size() > 0 && streamAPIStatements2.size() == 0) {
 			new StreamAPIMatcher(this).processStreamAPIStatements(leaves1, leaves2, streamAPIStatements1, innerNodes2);
 		}
+		if(!callbackLeaves1.isEmpty() || !callbackLeaves2.isEmpty()) {
+			List<AbstractCodeFragment> remainingLeaves1 = new ArrayList<>(callbackLeaves1);
+			List<AbstractCodeFragment> remainingLeaves2 = new ArrayList<>(callbackLeaves2);
+			for(AbstractCodeFragment leaf1 : leaves1) {
+				if(!alreadyMatched1(leaf1))
+					remainingLeaves1.add(leaf1);
+			}
+			for(AbstractCodeFragment leaf2 : leaves2) {
+				if(!alreadyMatched2(leaf2))
+					remainingLeaves2.add(leaf2);
+			}
+			List<CompositeStatementObject> remainingInnerNodes1 = new ArrayList<>(callbackInnerNodes1);
+			List<CompositeStatementObject> remainingInnerNodes2 = new ArrayList<>(callbackInnerNodes2);
+			for(CompositeStatementObject innerNode1 : innerNodes1) {
+				if(!alreadyMatched1(innerNode1))
+					remainingInnerNodes1.add(innerNode1);
+			}
+			for(CompositeStatementObject innerNode2 : innerNodes2) {
+				if(!alreadyMatched2(innerNode2))
+					remainingInnerNodes2.add(innerNode2);
+			}
+			processLeaves(remainingLeaves1, remainingLeaves2, new LinkedHashMap<String, String>(), false);
+			processInnerNodes(remainingInnerNodes1, remainingInnerNodes2, remainingLeaves1, remainingLeaves2, new LinkedHashMap<String, String>(), false, false);
+			leaves1.addAll(callbackLeaves1);
+			leaves2.addAll(callbackLeaves2);
+			for(CompositeStatementObject innerNode1 : callbackInnerNodes1) {
+				if(!alreadyMatched1(innerNode1))
+					innerNodes1.add(innerNode1);
+			}
+			for(CompositeStatementObject innerNode2 : callbackInnerNodes2) {
+				if(!alreadyMatched2(innerNode2))
+					innerNodes2.add(innerNode2);
+			}
+			innerNodes1.removeIf(this::alreadyMatched1);
+			innerNodes2.removeIf(this::alreadyMatched2);
+		}
 		
 		updateNonMappedLeavesT1(leaves1);
 		updateNonMappedLeavesT2(leaves2);
@@ -2962,6 +3118,67 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 		}
 		for(AbstractCodeFragment statement : getNonMappedLeavesT1()) {
 			inlinedVariableAssignment(statement, nonMappedLeavesT2);
+		}
+	}
+
+	//the statements with a single callback with a body, whose (innermost) call is not called by any statement of the other side
+	private void expandCallbacksOfRemovedCalls(List<AbstractCodeFragment> leaves, List<CompositeStatementObject> innerNodes, List<AbstractCodeFragment> otherLeaves,
+			Set<AbstractCodeFragment> callbackLeaves, Set<CompositeStatementObject> callbackInnerNodes,
+			List<UMLAnonymousClass> anonymousClassList, Map<AbstractCodeFragment, VariableDeclarationContainer> map, VariableDeclarationContainer container) {
+		for(AbstractCodeFragment leaf : new ArrayList<>(leaves)) {
+			if(leaf.getLambdas().size() != 1 || leaf.getLambdas().get(0).getBody() == null) {
+				continue;
+			}
+			LambdaExpressionObject lambda = leaf.getLambdas().get(0);
+			AbstractCall wrappingCall = null;
+			for(AbstractCall call : leaf.getMethodInvocations()) {
+				if(call.getLocationInfo().subsumes(lambda.getLocationInfo()) && (wrappingCall == null || wrappingCall.getLocationInfo().subsumes(call.getLocationInfo()))) {
+					wrappingCall = call;
+				}
+			}
+			if(wrappingCall == null) {
+				continue;
+			}
+			//the calls of the other side, which may have type arguments, i.e., it.each<FetchPolicy>([...])("...", async () => {...})
+			boolean called = false;
+			for(AbstractCodeFragment otherLeaf : otherLeaves) {
+				for(AbstractCall otherCall : otherLeaf.getMethodInvocations()) {
+					if(otherCall.getName().equals(wrappingCall.getName())) {
+						called = true;
+						break;
+					}
+				}
+				if(called) {
+					break;
+				}
+			}
+			if(!called) {
+				//expanded into copies, as the statements of the callback are matched in a second pass
+				expandAnonymousAndLambdas(leaf, new ArrayList<>(leaves), new ArrayList<>(innerNodes), callbackLeaves, callbackInnerNodes, anonymousClassList, map, container, true);
+			}
+		}
+	}
+
+	//the fragments of the second side matched by the mappers of test callbacks below the mapper (lambda mappers of the mapper and of its mappings, at any depth),
+	//while the statements matched by the mappers of other lambdas can be the inlined code, i.e., ifPresent(throwable -> {...}) replacing ifPresent(this::pruneStackTrace)
+	private static void collectFragmentsMatchedInLambdaMappers2(UMLOperationBodyMapper mapper, Set<AbstractCodeFragment> fragments, List<LocationInfo> identicallyMatchedStatements, Set<UMLOperationBodyMapper> visited) {
+		List<UMLOperationBodyMapper> lambdaMappers = new ArrayList<>(mapper.getLambdaMappers());
+		for(AbstractCodeMapping mapping : mapper.getMappings()) {
+			lambdaMappers.addAll(mapping.getLambdaMappers());
+		}
+		for(UMLOperationBodyMapper lambdaMapper : lambdaMappers) {
+			if(visited.add(lambdaMapper)) {
+				for(AbstractCodeMapping mapping : lambdaMapper.getMappings()) {
+					if(lambdaMapper.isTestCallbackMapper()) {
+						fragments.add(mapping.getFragment2());
+					}
+					//an identically mapped statement contains no inlined code, i.e., an unchanged it(...) test without a callback mapper
+					if(mapping.getFragment2() instanceof StatementObject && mapping.getFragment1().getString().equals(mapping.getFragment2().getString())) {
+						identicallyMatchedStatements.add(mapping.getFragment2().getLocationInfo());
+					}
+				}
+				collectFragmentsMatchedInLambdaMappers2(lambdaMapper, fragments, identicallyMatchedStatements, visited);
+			}
 		}
 	}
 
@@ -3201,6 +3418,18 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 		return false;
 	}
 
+	//a return whose entire expression is replaced, i.e., return hookResult; -> return !!wrapperState.connectionsStore.getState().connections.byId[info.id];
+	public static boolean returnOfReplacedExpression(AbstractCodeMapping mapping, Constants LANG1, Constants LANG2) {
+		String fragment1 = mapping.getFragment1().getString();
+		String fragment2 = mapping.getFragment2().getString();
+		if(mapping.getReplacements().size() != 1 || !fragment1.startsWith(LANG1.RETURN_SPACE) || !fragment2.startsWith(LANG2.RETURN_SPACE)) {
+			return false;
+		}
+		Replacement replacement = mapping.getReplacements().iterator().next();
+		return fragment1.equals(LANG1.RETURN_SPACE + replacement.getBefore() + LANG1.STATEMENT_TERMINATION) &&
+				fragment2.equals(LANG2.RETURN_SPACE + replacement.getAfter() + LANG2.STATEMENT_TERMINATION);
+	}
+
 	public UMLOperationBodyMapper(UMLOperationBodyMapper operationBodyMapper, UMLOperation addedOperation,
 			Map<String, String> parameterToArgumentMap1, Map<String, String> parameterToArgumentMap2, UMLAbstractClassDiff classDiff, AbstractCall operationInvocation, boolean nested, Optional<List<AbstractCodeFragment>> leaves1Sublist, Optional<UMLModelDiff> modelDiff) throws RefactoringMinerTimedOutException {
 		this.parentMapper = operationBodyMapper;
@@ -3350,7 +3579,7 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 						for(AbstractCodeFragment leaf2 : leaves2) {
 							if(mapping.getFragment1().getString().equals(leaf2.getString())) {
 								CompositeStatementObject parent1 = mapping.getFragment1().getParent();
-								if(parent1.getParent() != null && (!operationBodyMapper.alreadyMatched1(parent1) || (parent1.isBlock() && !operationBodyMapper.alreadyMatched1(parent1.getParent())))) {
+								if(parent1 != null && parent1.getParent() != null && (!operationBodyMapper.alreadyMatched1(parent1) || (parent1.isBlock() && !operationBodyMapper.alreadyMatched1(parent1.getParent())))) {
 									AbstractCodeFragment fragment = mapping.getFragment1();
 									expandAnonymousAndLambdas(fragment, leaves1, innerNodes1, addedLeaves1, addedInnerNodes1, operationBodyMapper.anonymousClassList1(), codeFragmentOperationMap1, container1, false);
 									break;
@@ -4134,6 +4363,21 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 					}
 				}
 			}
+			//the statements of the expanded test callbacks already matched by their mappers are not inlined code,
+			//i.e., the statements of the test callbacks of a module, whose it(...) calls are mapped with replacements
+			//as well as the fragments within the statements matched identically by them, whose lambdas have no mapper,
+			//i.e., () => new Observable((o) => o.error(standardError)) in an unchanged const linkStub = jest.fn(...) of a test
+			Set<AbstractCodeFragment> matchedInLambdaMappers2 = new HashSet<>();
+			List<LocationInfo> identicallyMatchedStatements2 = new ArrayList<>();
+			collectFragmentsMatchedInLambdaMappers2(operationBodyMapper, matchedInLambdaMappers2, identicallyMatchedStatements2, Collections.newSetFromMap(new IdentityHashMap<>()));
+			if(!matchedInLambdaMappers2.isEmpty() || !identicallyMatchedStatements2.isEmpty()) {
+				Predicate<AbstractCodeFragment> accountedFor = fragment -> matchedInLambdaMappers2.contains(fragment) ||
+						identicallyMatchedStatements2.stream().anyMatch(location -> location.subsumes(fragment.getLocationInfo()));
+				leaves2.removeIf(leaf -> addedLeaves2.contains(leaf) && accountedFor.test(leaf));
+				innerNodes2.removeIf(node -> addedInnerNodes2.contains(node) && accountedFor.test(node));
+				addedLeaves2.removeIf(accountedFor);
+				addedInnerNodes2.removeIf(accountedFor);
+			}
 			List<CompositeStatementObject> innerNodes1 = removedOperationBody != null ? removedOperationBody.getCompositeStatement().getInnerNodes() : new ArrayList<>();
 			Set<AbstractCodeFragment> addedLeaves1 = new LinkedHashSet<AbstractCodeFragment>();
 			Set<CompositeStatementObject> addedInnerNodes1 = new LinkedHashSet<CompositeStatementObject>();
@@ -4405,7 +4649,8 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 	}
 
 	public Set<Pair<VariableDeclaration, VariableDeclaration>> getMatchedVariables() {
-		if(matchedVariables.isEmpty() && container1.hasEmptyBody() && container2.hasEmptyBody() && operationSignatureDiff != null) {
+		//the parameters of empty bodies and of signatures without body, i.e., push(client: ApolloClient<any>): void in a type literal
+		if(matchedVariables.isEmpty() && (container1.hasEmptyBody() || container1.getBody() == null) && (container2.hasEmptyBody() || container2.getBody() == null) && operationSignatureDiff != null) {
 			return operationSignatureDiff.getCommonParameters();
 		}
 		return matchedVariables;
@@ -4461,6 +4706,21 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 					RenameVariableRefactoring rename = (RenameVariableRefactoring)refactoring;
 					matchedVariables.add(Pair.of(rename.getOriginalVariable(), rename.getRenamedVariable()));
 				}
+			}
+			//a test becoming a parameterized test, whichever step paired them, i.e., @Test f0_sfa() -> @ParameterizedTest(name = "[{arguments}]") @ArgumentsSource(DncTestArguments.class) f0_sfa(),
+			//which reads the configuration injected through the constructor of its class (DNC 3783aea8), or @Test statisticsFile_containsExpectedStats(@TempDir File tempDir)
+			//-> @ParameterizedTest @EnumSource(RepairStrategy.class) statisticsFile_containsExpectedStats(RepairStrategy repairStrategy, @TempDir File tempDir) (sorald ceb2aa42),
+			//unless the parameterized test is already reported with its data provider, which an equal refactoring would replace;
+			//a test moved between a removed and an added class has no class diff, so UMLModelDiff reports it, and the class diff its mapper is handed to, if the move is tentative
+			UMLOperation operation1 = getOperation1();
+			UMLOperation operation2 = getOperation2();
+			if(classDiff != null && UMLAbstractClassDiff.parameterizedByPairing(operation1, operation2) && !classDiff.parameterizedTestReported(operation2)) {
+				temp.add(new ParameterizeTestRefactoring(this, classDiff.migratedTest(operation1)));
+			}
+			//the removed tests calling the helper that became the parameterized test with their values as rows,
+			//i.e., All() { this.All(Linq.singleton(0), isEvenFunc, true); ... } with All(source, predicate, expected) -> @ParameterizedTest @MethodSource("All_TestData") All(source, predicate, expected)
+			if(classDiff != null) {
+				temp.addAll(classDiff.testsParameterizedThroughHelper(this));
 			}
 			this.refactorings.addAll(temp);
 		}
@@ -4838,6 +5098,57 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 		return count;
 	}
 
+	//the mappings of returns whose entire expression is replaced, when one of them returns from a function nested in the container, i.e., a callback or an object method,
+	//which share only the return with the other statement, i.e., return queryStorage; of getStorage() -> return !!wrapperState...; of every((info) => {...}) (compass 00209272),
+	//unlike the returns of the containers themselves, i.e., return !halt.get(); -> return firing; of the extracted isFiring() (drools 1bf2875e)
+	public int nestedReplacedReturnMappings() {
+		int count = 0;
+		for(AbstractCodeMapping mapping : getMappings()) {
+			if(returnOfReplacedExpression(mapping, LANG1, LANG2) &&
+					(!ownStatement(container1, mapping.getFragment1()) || !ownStatement(container2, mapping.getFragment2()))) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	//a statement of the container itself, not of a function nested in it
+	private static boolean ownStatement(VariableDeclarationContainer container, AbstractCodeFragment fragment) {
+		if(container.getBody() != null) {
+			return container.getBody().getCompositeStatement().getLeaves().contains(fragment);
+		}
+		if(container instanceof ModuleContainer module) {
+			return module.getLeaves().contains(fragment);
+		}
+		return true;
+	}
+
+	//the mappings of statements calling lambdas with non-empty bodies, which share no other mapped statement than their nested shells and blocks,
+	//i.e., useEffect(() => { return () => { suspenseCache.remove(query, variables); }; }, []); and useEffect(() => { clearTimeout(timeout); return () => { timeout = setTimeout(cleanup); }; }, []);
+	public int lambdaShellMappings() {
+		int count = 0;
+		for(AbstractCodeMapping mapping : getMappings()) {
+			if(mapping instanceof LeafMapping && mapping.getFragment1().countableStatement() && mapping.getFragment2().countableStatement() && lambdaShell(mapping))
+				count++;
+		}
+		return count;
+	}
+
+	private boolean lambdaShell(AbstractCodeMapping mapping) {
+		List<LambdaExpressionObject> lambdas1 = mapping.getFragment1().getLambdas().stream().filter(lambda -> lambda.getBody() != null).toList();
+		List<LambdaExpressionObject> lambdas2 = mapping.getFragment2().getLambdas().stream().filter(lambda -> lambda.getBody() != null).toList();
+		if(lambdas1.isEmpty() || lambdas2.isEmpty() || lambdas1.stream().allMatch(lambda -> lambda.getBody().getCompositeStatement().getStatements().isEmpty()))
+			return false;
+		for(AbstractCodeMapping other : getMappings()) {
+			if(other != mapping && other.getFragment1().countableStatement() && other.getFragment2().countableStatement() &&
+					lambdas1.stream().anyMatch(lambda -> lambda.getLocationInfo().subsumes(other.getFragment1().getLocationInfo())) &&
+					lambdas2.stream().anyMatch(lambda -> lambda.getLocationInfo().subsumes(other.getFragment2().getLocationInfo())) &&
+					!(other instanceof LeafMapping && lambdaShell(other)))
+				return false;
+		}
+		return true;
+	}
+
 	public int nonMappedElementsT1() {
 		int nonMappedInnerNodeCount = 0;
 		for(CompositeStatementObject composite : getNonMappedInnerNodesT1()) {
@@ -4850,6 +5161,63 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 				nonMappedLeafCount++;
 		}
 		return nonMappedLeafCount + nonMappedInnerNodeCount;
+	}
+
+	//the statements within the lambdas of container1 left unmapped, which the non-mapped lists exclude after expanding the lambdas for matching,
+	//while their mapped statements count as mappings, i.e., the useCallback callback of a React hook inlined to its caller
+	public int nonMappedLambdaElementsT1() {
+		Map<AbstractCodeFragment, AbstractCodeFragment> counterparts = new HashMap<>();
+		for(AbstractCodeMapping mapping : mappings) {
+			counterparts.put(mapping.getFragment1(), mapping.getFragment2());
+		}
+		return container1 != null && container1.getBody() != null ? nonMappedLambdaElements(container1.getBody().getCompositeStatement(), counterparts, nonMappedLeavesT1, nonMappedInnerNodesT1) : 0;
+	}
+
+	//the lambdas of an unmapped statement, i.e., return useSyncExternalStore(useCallback((forceUpdate) => {...}), ...),
+	//of a statement mapped to one without lambdas, i.e., subscribeTimeoutRef.current = setTimeout(() => {...}) and previousVariables.current = variables,
+	//and the lambdas without mapped statements (besides their body block) of a statement mapped to one with lambda bodies are not compared with the other side,
+	//while the lambda of a statement mapped to another statement with lambdas is compared together with that statement, i.e., $(e).change((e1, param1) -> {...});
+	//or replaced with a method reference, i.e., cart -> {...} and this::validateForm; the nested lambdas are checked in both cases
+	private static int nonMappedLambdaElements(CompositeStatementObject body, Map<AbstractCodeFragment, AbstractCodeFragment> counterparts,
+			List<AbstractCodeFragment> nonMappedLeaves, List<CompositeStatementObject> nonMappedInnerNodes) {
+		Deque<Pair<LambdaExpressionObject, Boolean>> lambdas = new ArrayDeque<>();
+		List<AbstractCodeFragment> statements = new ArrayList<>(body.getLeaves());
+		statements.addAll(body.getInnerNodes());
+		for(AbstractCodeFragment statement : statements) {
+			addLambdas(statement, counterparts, lambdas);
+		}
+		int count = 0;
+		Set<LambdaExpressionObject> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+		while(!lambdas.isEmpty()) {
+			Pair<LambdaExpressionObject, Boolean> pair = lambdas.poll();
+			LambdaExpressionObject lambda = pair.getLeft();
+			if(!visited.add(lambda) || lambda.getBody() == null) {
+				continue;
+			}
+			CompositeStatementObject lambdaBody = lambda.getBody().getCompositeStatement();
+			List<AbstractCodeFragment> fragments = new ArrayList<>(lambdaBody.getLeaves());
+			fragments.addAll(lambdaBody.getInnerNodes());
+			fragments.remove(lambdaBody);
+			for(AbstractCodeFragment fragment : fragments) {
+				if(pair.getRight() && !counterparts.containsKey(fragment) && !nonMappedLeaves.contains(fragment) && !nonMappedInnerNodes.contains(fragment) && fragment.countableStatement()) {
+					count++;
+				}
+				addLambdas(fragment, counterparts, lambdas);
+			}
+		}
+		return count;
+	}
+
+	//each lambda of the fragment, with whether it is compared with the other side
+	private static void addLambdas(AbstractCodeFragment fragment, Map<AbstractCodeFragment, AbstractCodeFragment> counterparts, Deque<Pair<LambdaExpressionObject, Boolean>> lambdas) {
+		AbstractCodeFragment counterpart = counterparts.get(fragment);
+		for(LambdaExpressionObject lambda : fragment.getLambdas()) {
+			boolean uncompared = counterpart == null || counterpart.getLambdas().isEmpty() ||
+					(lambda.getBody() != null && counterpart.getLambdas().stream().anyMatch(other -> other.getBody() != null) &&
+					lambda.getBody().getCompositeStatement().getLeaves().stream().noneMatch(counterparts::containsKey) &&
+					lambda.getBody().getCompositeStatement().getInnerNodes().stream().noneMatch(node -> node != lambda.getBody().getCompositeStatement() && counterparts.containsKey(node)));
+			lambdas.add(Pair.of(lambda, uncompared));
+		}
 	}
 
 	public int nonMappedLeafElementsT1() {
@@ -5544,6 +5912,166 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 
 	public boolean involvesTestMethods() {
 		return container1.hasTestAnnotation() && container2.hasTestAnnotation();
+	}
+
+	//a pairing of code moved into or out of a test fixture is evidence of a move when one of its statement mappings is exact,
+	//or differs only by replacements the move itself explains, unlike assertEquals(0, var) -> assertEquals(expected, actual) (jacoco 783aa63e)
+	public boolean containsMovedCode() {
+		for(AbstractCodeMapping mapping : mappings) {
+			if(!(mapping instanceof LeafMapping) || mapping.getFragment1() instanceof AbstractExpression || mapping.getFragment2() instanceof AbstractExpression) {
+				continue;
+			}
+			if(mapping.isExact()) {
+				return true;
+			}
+			boolean explained = true;
+			for(Replacement replacement : mapping.getReplacements()) {
+				if(!replacementExplainedByMove(replacement, mapping)) {
+					explained = false;
+					break;
+				}
+			}
+			//no replacement: an identical statement, or a local variable declaration that became the assignment of a field,
+			//i.e., ZkServer zkServer = TestUtil.startZkServer(...); -> _zkServer = TestUtil.startZkServer(...); (zkclient ece5ae61)
+			if(explained) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private boolean replacementExplainedByMove(Replacement replacement, AbstractCodeMapping mapping) {
+		String before = replacement.getBefore();
+		String after = replacement.getAfter();
+		//the same field, qualified or not, i.e., mockBackEnd.start(); -> this.mockBackEnd.start(); (spring-boot b4208edd)
+		if(after.equals(LANG2.THIS_DOT + before) || before.equals(LANG1.THIS_DOT + after)) {
+			return true;
+		}
+		//a local variable of the source that became a field of the target, i.e., zkServer.shutdown(); -> _zkServer.shutdown(); (zkclient ece5ae61),
+		//or rtx.close(); -> holder.rtx.close(); (treetank 1f849b42)
+		if(replacement.getType().equals(ReplacementType.VARIABLE_NAME) && container1.getVariableDeclaration(before) != null) {
+			String field = after.startsWith(LANG2.THIS_DOT) ? after.substring(LANG2.THIS_DOT.length()) : after;
+			if(field.contains(".")) {
+				field = field.substring(0, field.indexOf("."));
+			}
+			if(container2.getVariableDeclaration(field) == null && nextClassDeclaresAttribute(field)) {
+				return true;
+			}
+		}
+		//a field of the source that became a local variable of the target, as when a fixture is inlined into a test,
+		//i.e., hTable.close(); in tearDown() -> table.close(); in testMajorCompactionFromAdmin() (hbase 587f5bc1)
+		if(replacement.getType().equals(ReplacementType.VARIABLE_NAME) && container1.getVariableDeclaration(before) == null &&
+				originalClassDeclaresAttribute(before) && container2.getVariableDeclaration(after) != null) {
+			return true;
+		}
+		//the class of a static call, i.e., UserTest.getTestUsers(...) -> RegisterServiceTest.getTestUsers(...) (alovoa 9c017939)
+		if(replacement.getType().equals(ReplacementType.VARIABLE_NAME) && modelDiff != null &&
+				modelDiff.getParentModel().getClassList().stream().anyMatch(c -> c.getNonQualifiedName().equals(before)) &&
+				modelDiff.getChildModel().getClassList().stream().anyMatch(c -> c.getNonQualifiedName().equals(after))) {
+			return true;
+		}
+		//the same receiver calling another method, in statements that are only the call, i.e., Graphviz.useEngine(null); -> Graphviz.releaseEngine(); (graphviz-java afcc3e45)
+		if(replacement instanceof MethodInvocationReplacement invocationReplacement) {
+			AbstractCall call1 = invocationReplacement.getInvokedOperationBefore();
+			AbstractCall call2 = invocationReplacement.getInvokedOperationAfter();
+			if(call1.getExpression() != null && call1.getExpression().equals(call2.getExpression()) &&
+					mapping.getFragment1().getString().equals(call1.getString() + LANG1.STATEMENT_TERMINATION) &&
+					mapping.getFragment2().getString().equals(call2.getString() + LANG2.STATEMENT_TERMINATION)) {
+				return true;
+			}
+		}
+		//the same call qualified by the class its method moved to, i.e., addToSysPath(...) -> MontySolrSetup.addToSysPath(...) (montysolr 39fec1a6)
+		if(replacement instanceof MethodInvocationReplacement invocationReplacement) {
+			AbstractCall call1 = invocationReplacement.getInvokedOperationBefore();
+			AbstractCall call2 = invocationReplacement.getInvokedOperationAfter();
+			if(call1.getName().equals(call2.getName()) && call1.arguments().size() == call2.arguments().size() && call2.getExpression() != null && modelDiff != null &&
+					modelDiff.getChildModel().getClassList().stream().anyMatch(c -> c.getNonQualifiedName().equals(call2.getExpression()))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//a statement of the target identical to a statement of another set-up or tear-down method of its class before comes from that fixture, and is not an edited version
+	//of a statement of the source, i.e., admin.deleteTable(tableName); of tearDown() is not admin.createTable(desc, getSplitKeys()); of testMajorCompactionFromAdmin(),
+	//which setUp() had, while table.close(); of the same test is hTable.close(); of tearDown(), although another test already had table.close(); (hbase 587f5bc1)
+	public void removeMappingsToPreexistingStatements() {
+		Set<String> statementsBefore = null;
+		for(AbstractCodeMapping mapping : new ArrayList<>(mappings)) {
+			if(mapping instanceof LeafMapping && !mapping.isExact()) {
+				if(statementsBefore == null) {
+					statementsBefore = fixtureStatementsOfTargetClassBefore();
+				}
+				if(statementsBefore.contains(mapping.getFragment2().getString())) {
+					removeMapping(mapping);
+					nonMappedLeavesT1.add(mapping.getFragment1());
+					nonMappedLeavesT2.add(mapping.getFragment2());
+					//the variables extracted or inlined in the removed mapping go with it, i.e., Extract Variable desc in admin.createTable(desc, getSplitKeys());
+					for(Iterator<Refactoring> iterator = refactorings.iterator(); iterator.hasNext();) {
+						Refactoring r = iterator.next();
+						Set<AbstractCodeMapping> references = r instanceof ExtractVariableRefactoring extract ? extract.getReferences() :
+							r instanceof InlineVariableRefactoring inline ? inline.getReferences() : null;
+						if(references != null && references.remove(mapping) && references.isEmpty()) {
+							iterator.remove();
+						}
+					}
+				}
+			}
+		}
+	}
+
+	private Set<String> fixtureStatementsOfTargetClassBefore() {
+		UMLAbstractClass classBefore = null;
+		if(classDiff != null && container2.getClassName().equals(classDiff.getNextClass().getName())) {
+			classBefore = classDiff.getOriginalClass();
+		}
+		else if(modelDiff != null) {
+			for(UMLClass umlClass : modelDiff.getParentModel().getClassList()) {
+				if(umlClass.getName().equals(container2.getClassName())) {
+					classBefore = umlClass;
+					break;
+				}
+			}
+		}
+		Set<String> statements = new HashSet<>();
+		if(classBefore != null) {
+			for(UMLOperation operation : classBefore.getOperations()) {
+				if(operation.getBody() != null && (operation.isSetUpMethod() || operation.isTearDownMethod()) && !operation.equals(container1)) {
+					for(AbstractCodeFragment leaf : operation.getBody().getCompositeStatement().getLeaves()) {
+						statements.add(leaf.getString());
+					}
+				}
+			}
+		}
+		return statements;
+	}
+
+	private boolean originalClassDeclaresAttribute(String name) {
+		if(classDiff != null && container1.getClassName().equals(classDiff.getOriginalClass().getName())) {
+			return classDiff.getOriginalClass().getAttributes().stream().anyMatch(a -> a.getName().equals(name));
+		}
+		if(modelDiff != null) {
+			for(UMLClass umlClass : modelDiff.getParentModel().getClassList()) {
+				if(umlClass.getName().equals(container1.getClassName())) {
+					return umlClass.getAttributes().stream().anyMatch(a -> a.getName().equals(name));
+				}
+			}
+		}
+		return false;
+	}
+
+	private boolean nextClassDeclaresAttribute(String name) {
+		if(classDiff != null && container2.getClassName().equals(classDiff.getNextClass().getName())) {
+			return classDiff.getNextClass().getAttributes().stream().anyMatch(a -> a.getName().equals(name));
+		}
+		if(modelDiff != null) {
+			for(UMLClass umlClass : modelDiff.getChildModel().getClassList()) {
+				if(umlClass.getName().equals(container2.getClassName())) {
+					return umlClass.getAttributes().stream().anyMatch(a -> a.getName().equals(name));
+				}
+			}
+		}
+		return false;
 	}
 
 	public boolean involvesSetUpMethods() {
@@ -8119,6 +8647,7 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 										addToMappings((LeafMapping) mapping, mappingSet);
 										leaves2.remove(mapping.getFragment2());
 									}
+									addRowValueMappings(mappingSet);
 									this.internalParameterizeTestMultiMappings.add(multiMappings);
 									leafIterator1.remove();
 								}
@@ -8134,8 +8663,10 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 										else {
 											leaves1ToBeRemoved.add(minStatementMapping.getFragment1());
 										}
-										// internalParameterizeTest() generates LeafExpression mappings for parameterized test
-										internalParameterizeTest(mappingSet);
+										//the values of the selected mapping replaced by the values of a row of the parameterized test, not the values of the other candidates,
+										//i.e., not false of when(readonlyFlag.isSet()).thenReturn(false) mapped to the row value false, when the candidate when(delegate.isReadOnly()).thenReturn(readonly)
+										//is not selected, but when(readonlyFlag.isSet()).thenReturn(true) of testIsReadonlyWithReadonlyFlag(boolean readonly) (cryptofs 5741bccf)
+										addRowValueMappings(Set.of(minStatementMapping));
 										checkForSplitVariableDeclaration(minStatementMapping.getFragment1(), leaves1, leaves2, minStatementMapping, parameterToArgumentMap, equalNumberOfAssertions, isomorphic, leaves2ToBeRemoved);
 										checkForMergedVariableDeclaration(minStatementMapping.getFragment2(), leaves1, minStatementMapping, parameterToArgumentMap, equalNumberOfAssertions, isomorphic, leaves1ToBeRemoved);
 									}
@@ -8629,10 +9160,16 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 										addToMappings((LeafMapping) mapping, mappingSet);
 										leaves1.remove(mapping.getFragment1());
 									}
+									addRowValueMappings(mappingSet);
 									this.internalParameterizeTestMultiMappings.add(multiMappings);
 									leafIterator2.remove();
 								}
 								else {
+									//the values of each candidate removed statement are a row of the statement of the parameterized test, even if only one of them is mapped to it,
+									//i.e., the assertions of testEncodePath() with the values of each row -> the assertion of testEncodePath(String rawPath, String expectedEncoded) (firefly 7e5821ef)
+									if(mappingSet.size() > 1) {
+										addRowValueMappings(mappingSet);
+									}
 									if(!duplicateMappingInParentMapper(mappingSet)) {
 										AbstractCodeMapping alreadyMatched = null;
 										if((alreadyMatched = parentOrSiblingMapperContainsMapping(mappingSet)) != null && mappingSet.size() > 1) {
@@ -8793,12 +9330,27 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 		return matchCount;
 	}
 
+	//the string without its spaces and line feeds, like replaceAll("\s", "").replace("\n", ""), where \s is the space escape of Java, without the patterns
+	private static String withoutSpacesAndNewlines(String s) {
+		if(s.indexOf(' ') < 0 && s.indexOf('\n') < 0) {
+			return s;
+		}
+		StringBuilder sb = new StringBuilder(s.length());
+		for(int i = 0; i < s.length(); i++) {
+			char c = s.charAt(i);
+			if(c != ' ' && c != '\n') {
+				sb.append(c);
+			}
+		}
+		return sb.toString();
+	}
+
 	private boolean match(String s1, String s2) {
 		if(s1.equals(s2)) {
 			return true;
 		}
-		String removeWhitespace1 = s1.replaceAll("\s", "").replaceAll("\n", "");
-		String removeWhitespace2 = s2.replaceAll("\s", "").replaceAll("\n", "");
+		String removeWhitespace1 = withoutSpacesAndNewlines(s1);
+		String removeWhitespace2 = withoutSpacesAndNewlines(s2);
 		if(removeWhitespace1.equals(removeWhitespace2)) {
 			return true;
 		}
@@ -8934,7 +9486,23 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 		return new TreeSet<LeafMapping>();
 	}
 
+	//the replacements of the mappings match the values of a row of the parameterized test
 	private boolean internalParameterizeTest(Set<LeafMapping> mappingSet) {
+		return rowValueMappings(mappingSet) != null;
+	}
+
+	//the values of a row of the parameterized test are mapped to the values they replace in the mappings
+	private void addRowValueMappings(Collection<? extends AbstractCodeMapping> mappings) {
+		List<LeafMapping> rowValueMappings = rowValueMappings(mappings);
+		if(rowValueMappings != null) {
+			for(LeafMapping leafMapping : rowValueMappings) {
+				addMapping(leafMapping);
+			}
+		}
+	}
+
+	//the leaf mappings of the replaced values to the values of a row of the parameterized test, or null when the replacements match no row
+	private List<LeafMapping> rowValueMappings(Collection<? extends AbstractCodeMapping> mappingSet) {
 		if(container2.hasParameterizedTestAnnotation() && !container1.hasParameterizedTestAnnotation() && classDiff instanceof UMLClassBaseDiff) {
 			List<String> parameterNames = parameterNameList2;
 			List<List<String>> parameterValues = ((UMLClassBaseDiff)classDiff).getParameterValues((UMLOperation)container2);
@@ -8974,13 +9542,10 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 			Map<Integer, Integer> matchingTestParameters = matchParamsWithReplacements(parameterValues, parameterNames, replacements, this, originalClass);
 			int max = matchingTestParameters.isEmpty() ? 0 : Collections.max(matchingTestParameters.values());
 			if(max >= 1) {
-				for(LeafMapping leafMapping : leafMappings) {
-					addMapping(leafMapping);
-				}
-				return true;
+				return leafMappings;
 			}
 		}
-		return false;
+		return null;
 	}
 
 	private boolean nestedDirectlyUnderMethodBody(AbstractCodeMapping mapping) {
@@ -11845,7 +12410,15 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 							break;
 						}
 					}
-					if(!extractedWithinLambda && minStatementMapping.getFragment2().getVariableDeclarations().contains(extract.getVariableDeclaration())) {
+					//the variable extracted in an operation of an anonymous class of the statement, i.e., in a method of the returned object literal, is not declared by the statement
+					boolean extractedWithinAnonymous = false;
+					for(AnonymousClassDeclarationObject anonymous : minStatementMapping.getFragment2().getAnonymousClassDeclarations()) {
+						if(anonymous.getLocationInfo().subsumes(extract.getVariableDeclaration().getLocationInfo())) {
+							extractedWithinAnonymous = true;
+							break;
+						}
+					}
+					if(!extractedWithinLambda && !extractedWithinAnonymous && minStatementMapping.getFragment2().getVariableDeclarations().contains(extract.getVariableDeclaration())) {
 						if(ownedByLambda1 == ownedByLambda2) {
 							conflictingMappingFound = true;
 						}
@@ -13061,7 +13634,7 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 					mappedChildrenSize++;
 				}
 			}
-			else if(compStatements1.size() == compStatements2.size() && comp1.getLeaves().isEmpty() && comp2.getLeaves().isEmpty()) {
+			else if(compStatements1.size() == compStatements2.size() && !comp1.hasLeaves() && !comp2.hasLeaves()) {
 				for(int i=0; i<compStatements1.size(); i++) {
 					if(compStatements1.get(i).getString().equals(LANG1.OPEN_BLOCK) && compStatements2.get(i).getString().equals(LANG2.OPEN_BLOCK) &&
 							((CompositeStatementObject)compStatements1.get(i)).getStatements().contains(mapping.getFragment1()) &&
@@ -13674,6 +14247,12 @@ public class UMLOperationBodyMapper implements Comparable<UMLOperationBodyMapper
 						boolean removedMethodWithIdenticalBodyFound = false;
 						for(UMLOperation removedOperation : classDiff.getRemovedOperations()) {
 							if(removedOperation.getBodyHashCode() == matchingOperation.getBodyHashCode()) {
+								removedMethodWithIdenticalBodyFound = true;
+								break;
+							}
+							//the Java method migrated to Kotlin is still unmatched, since its parameter types changed, i.e., int readInt(int firstByte, int prefixMask) -> fun readInt(firstByte: Int, prefixMask: Int): Int
+							if(LANG1.equals(Constants.JAVA) && LANG2.equals(Constants.KOTLIN) && removedOperation.getName().equals(matchingOperation.getName()) &&
+									removedOperation.getParameterNameList().equals(matchingOperation.getParameterNameList())) {
 								removedMethodWithIdenticalBodyFound = true;
 								break;
 							}

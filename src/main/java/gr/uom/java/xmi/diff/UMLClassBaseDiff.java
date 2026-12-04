@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -28,8 +29,11 @@ import gr.uom.java.xmi.ModuleContainer;
 import gr.uom.java.xmi.UMLAnnotation;
 import gr.uom.java.xmi.UMLAnonymousClass;
 import gr.uom.java.xmi.LocationInfoProvider;
+import gr.uom.java.xmi.UMLAbstractClass;
 import gr.uom.java.xmi.UMLAttribute;
 import gr.uom.java.xmi.UMLClass;
+import org.refactoringminer.util.PathFileUtils;
+import gr.uom.java.xmi.UMLModel;
 import gr.uom.java.xmi.LocationInfo;
 import gr.uom.java.xmi.UMLPreprocessorStatement;
 import gr.uom.java.xmi.UMLComment;
@@ -175,17 +179,17 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 
 	private static UMLAttribute attributeReplacingTypeAlias(UMLTypeAlias typeAlias, UMLClass otherClass, UMLClass aliasClass) {
 		for(UMLTypeAlias otherTypeAlias : otherClass.getTypeAliasList()) {
-			if(otherTypeAlias.getName().equals(typeAlias.getName())) {
+			if(otherTypeAlias.getNonQualifiedName().equals(typeAlias.getNonQualifiedName())) {
 				return null;
 			}
 		}
 		for(UMLAttribute attribute : aliasClass.getAttributes()) {
-			if(attribute.getName().equals(typeAlias.getName())) {
+			if(attribute.getName().equals(typeAlias.getNonQualifiedName())) {
 				return null;
 			}
 		}
 		for(UMLAttribute attribute : otherClass.getAttributes()) {
-			if(attribute.getName().equals(typeAlias.getName())) {
+			if(attribute.getName().equals(typeAlias.getNonQualifiedName())) {
 				return attribute;
 			}
 		}
@@ -267,12 +271,12 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 		checkForOperationSignatureChanges(this.removedOperations, this.addedOperations);
 		checkForNestedOperationsMovedToContainer();
 		checkForNestedOperationSignatureChanges();
-		checkForTestsParameterizedThroughHelper(this.removedOperations);
 		processAttributes();
 		checkForAttributeChanges();
 		checkForInlinedOperations();
 		checkForOperationsSplitByConfiguration();
 		List<UMLOperationBodyMapper> extractedbodyMappers = checkForExtractedOperations();
+		checkForOperationsMovedToNestedOperations(extractedbodyMappers);
 		checkForExtractedOperationsWithCallsInOtherMappers();
 		checkForInlinedOperationsToExtractedOperations(extractedbodyMappers);
 		checkForMovedCodeBetweenOperations();
@@ -719,7 +723,8 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 				for(UMLOperationBodyMapper mapper : operationBodyMapperList) {
 					if(!mapper.equals(setUpMapper)) {
 						UMLOperationBodyMapper moveCodeMapper = new UMLOperationBodyMapper(mapper, setUpMapper, this);
-						if(moveCodeMapper.getMappings().size() > 0) {
+						moveCodeMapper.removeMappingsToPreexistingStatements();
+						if(moveCodeMapper.containsMovedCode()) {
 							MoveCodeRefactoring ref = new MoveCodeRefactoring(moveCodeMapper.getContainer1(), moveCodeMapper.getContainer2(), moveCodeMapper, Type.MOVE_BETWEEN_EXISTING);
 							if(!moveCodeMappers.contains(moveCodeMapper))
 								moveCodeMappers.add(moveCodeMapper);
@@ -737,7 +742,8 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 				for(UMLOperationBodyMapper mapper : operationBodyMapperList) {
 					if(!mapper.equals(tearDownMapper)) {
 						UMLOperationBodyMapper moveCodeMapper = new UMLOperationBodyMapper(mapper, tearDownMapper, this);
-						if(moveCodeMapper.getMappings().size() > 0) {
+						moveCodeMapper.removeMappingsToPreexistingStatements();
+						if(moveCodeMapper.containsMovedCode()) {
 							MoveCodeRefactoring ref = new MoveCodeRefactoring(moveCodeMapper.getContainer1(), moveCodeMapper.getContainer2(), moveCodeMapper, Type.MOVE_BETWEEN_EXISTING);
 							if(!moveCodeMappers.contains(moveCodeMapper))
 								moveCodeMappers.add(moveCodeMapper);
@@ -812,7 +818,8 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 				for(UMLOperationBodyMapper mapper : operationBodyMapperList) {
 					if(mapper.nonMappedElementsT2() > 0) {
 						UMLOperationBodyMapper moveCodeMapper = new UMLOperationBodyMapper(removedOperation, mapper, this);
-						if(moveCodeMapper.getMappings().size() > 0) {
+						moveCodeMapper.removeMappingsToPreexistingStatements();
+						if(moveCodeMapper.containsMovedCode()) {
 							MoveCodeRefactoring ref = new MoveCodeRefactoring(moveCodeMapper.getContainer1(), moveCodeMapper.getContainer2(), moveCodeMapper, Type.MOVE_FROM_REMOVED);
 							if(!moveCodeMappers.contains(moveCodeMapper))
 								moveCodeMappers.add(moveCodeMapper);
@@ -843,7 +850,8 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 				for(UMLOperationBodyMapper mapper : operationBodyMapperList) {
 					if(mapper.nonMappedElementsT1() > 0) {
 						UMLOperationBodyMapper moveCodeMapper = new UMLOperationBodyMapper(mapper, addedOperation, this);
-						if(moveCodeMapper.getMappings().size() > 0) {
+						moveCodeMapper.removeMappingsToPreexistingStatements();
+						if(moveCodeMapper.containsMovedCode()) {
 							MoveCodeRefactoring ref = new MoveCodeRefactoring(moveCodeMapper.getContainer1(), moveCodeMapper.getContainer2(), moveCodeMapper, Type.MOVE_TO_ADDED);
 							if(!moveCodeMappers.contains(moveCodeMapper))
 								moveCodeMappers.add(moveCodeMapper);
@@ -872,7 +880,7 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 			}
 		}
 		for(UMLOperationBodyMapper moveCodeMapper : potentialCodeMoveBetweenSetUpTearDownMethods) {
-			if(moveCodeMapper.getMappings().size() > 0) {
+			if(moveCodeMapper.containsMovedCode()) {
 				MoveCodeRefactoring ref = new MoveCodeRefactoring(moveCodeMapper.getContainer1(), moveCodeMapper.getContainer2(), moveCodeMapper, Type.MOVE_BETWEEN_EXISTING);
 				if(!moveCodeMappers.contains(moveCodeMapper))
 					moveCodeMappers.add(moveCodeMapper);
@@ -921,6 +929,34 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 						moveCodeMappers.add(moveCodeMapper);
 					if(!moveCodeMappers.contains(caller))
 						moveCodeMappers.add(caller);
+					refactorings.add(ref);
+				}
+			}
+		}
+		//the statements moved from a C/C++ function to an added function called by the added variant of the function in a sibling preprocessor branch,
+		//with the moved expressions replaced by the parameters of the added function, i.e., __free_pages(virt_to_page(tsk->stack), THREAD_SIZE_ORDER); moved from
+		//free_thread_stack() of #ifdef CONFIG_VMAP_STACK to thread_stack_free_rcu(struct rcu_head *rh) passed to call_rcu() by thread_stack_delayed_free(), which
+		//the free_thread_stack() of #else /* !CONFIG_VMAP_STACK */ calls
+		for(UMLOperation addedOperation : addedOperations) {
+			if(addedOperation.getBody() == null || extractedOperation(addedOperation)) {
+				continue;
+			}
+			for(UMLOperationBodyMapper source : mappers) {
+				if(source.nonMappedElementsT1() == 0 || source.getOperation1() == null || source.getOperation2() == null || containCallToOperation(addedOperation, source.getContainer2()) ||
+						!calledByAddedVariant(addedOperation, source.getOperation2())) {
+					continue;
+				}
+				UMLOperationBodyMapper moveCodeMapper = new UMLOperationBodyMapper(source, addedOperation, this);
+				int movedStatements = 0;
+				for(AbstractCodeMapping mapping : moveCodeMapper.getMappings()) {
+					if(movedStatementToAddedOperation(mapping, source, addedOperation)) {
+						movedStatements++;
+					}
+				}
+				if(movedStatements > 0) {
+					MoveCodeRefactoring ref = new MoveCodeRefactoring(moveCodeMapper.getContainer1(), moveCodeMapper.getContainer2(), moveCodeMapper, Type.MOVE_TO_ADDED);
+					if(!moveCodeMappers.contains(moveCodeMapper))
+						moveCodeMappers.add(moveCodeMapper);
 					refactorings.add(ref);
 				}
 			}
@@ -1247,7 +1283,9 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 			UMLAttribute removedAttribute = removedAttributeIterator.next();
 			for(Iterator<UMLAttribute> addedAttributeIterator = addedAttributes.iterator(); addedAttributeIterator.hasNext();) {
 				UMLAttribute addedAttribute = addedAttributeIterator.next();
-				if(removedAttribute.getName().equals(addedAttribute.getName())) {
+				//the attributes of union members are paired only within the paired members, i.e., not type of { type: 'set-connection-string-error'; errorMessage }
+				//with type of { type: 'set-enable-editing-connection-string'; enableEditing } (compass 199d4255)
+				if(removedAttribute.getName().equals(addedAttribute.getName()) && !(inUnionMembers(removedAttribute) && inUnionMembers(addedAttribute))) {
 					UMLAttributeDiff attributeDiff = new UMLAttributeDiff(removedAttribute, addedAttribute, this, modelDiff);
 					refactorings.addAll(attributeDiff.getRefactorings());
 					addedAttributeIterator.remove();
@@ -1367,7 +1405,7 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 			if(attribute.getName().isEmpty()) {
 				continue;
 			}
-    		UMLAttribute attributeWithTheSameName = nextClass.attributeWithTheSameNameIgnoringChangedType(attribute);
+    		UMLAttribute attributeWithTheSameName = attributeWithTheSameNameInPairedUnionMember(attribute, nextClass, true);
 			if(attributeWithTheSameName == null) {
     			this.removedAttributes.add(attribute);
     		}
@@ -1391,7 +1429,7 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 			if(attribute.getName().isEmpty()) {
 				continue;
 			}
-    		UMLAttribute attributeWithTheSameName = originalClass.attributeWithTheSameNameIgnoringChangedType(attribute);
+    		UMLAttribute attributeWithTheSameName = attributeWithTheSameNameInPairedUnionMember(attribute, originalClass, false);
 			if(attributeWithTheSameName == null) {
     			this.addedAttributes.add(attribute);
     		}
@@ -1411,6 +1449,137 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
     			}
 			}
     	}
+	}
+
+	//the members of the two unions paired in processAttributes, computed once
+	private UnionMemberPairs unionMemberPairs;
+
+	//the attribute with the same name of the other class, or, when both classes are unions with object type members, of the paired member of the other union,
+	//since several members declare attributes with the same name, i.e., type in each member of type Action = { type: 'set-connection-string-error'; errorMessage } | ...
+	private UMLAttribute attributeWithTheSameNameInPairedUnionMember(UMLAttribute attribute, UMLAbstractClass otherClass, boolean original) {
+		if(!inUnionMembers(attribute)) {
+			return otherClass.attributeWithTheSameNameIgnoringChangedType(attribute);
+		}
+		return attributeInPairedUnionMember(attribute, original);
+	}
+
+	//the attribute is declared by a member of a union, and the other class is also a union
+	protected boolean inUnionMembers(UMLAttribute attribute) {
+		return attribute.getUnionMember() >= 0 && hasUnionMembers(originalClass) && hasUnionMembers(nextClass);
+	}
+
+	//the attribute with the same name in the member of the other union paired with the member of the attribute, or null when the member is not paired
+	protected UMLAttribute attributeInPairedUnionMember(UMLAttribute attribute, boolean original) {
+		UMLAbstractClass otherClass = original ? nextClass : originalClass;
+		if(unionMemberPairs == null) {
+			unionMemberPairs = pairUnionMembers(unionMembers(originalClass), unionMembers(nextClass));
+		}
+		Integer otherMember = original ? unionMemberPairs.get(attribute.getUnionMember()) : unionMemberPairs.inverse(attribute.getUnionMember());
+		if(otherMember == null) {
+			return null;
+		}
+		for(UMLAttribute otherAttribute : otherClass.getAttributes()) {
+			if(otherAttribute.getUnionMember() == otherMember && otherAttribute.getName().equals(attribute.getName())) {
+				return otherAttribute;
+			}
+		}
+		return null;
+	}
+
+	private static boolean hasUnionMembers(UMLAbstractClass umlClass) {
+		return umlClass.getAttributes().stream().anyMatch(attribute -> attribute.getUnionMember() >= 0);
+	}
+
+	private static Map<Integer, List<UMLAttribute>> unionMembers(UMLAbstractClass umlClass) {
+		Map<Integer, List<UMLAttribute>> members = new LinkedHashMap<>();
+		for(UMLAttribute attribute : umlClass.getAttributes()) {
+			if(attribute.getUnionMember() >= 0) {
+				members.computeIfAbsent(attribute.getUnionMember(), k -> new ArrayList<>()).add(attribute);
+			}
+		}
+		return members;
+	}
+
+	private record UnionMemberPairs(Map<Integer, Integer> pairs) {
+		Integer get(int member1) {
+			return pairs.get(member1);
+		}
+		Integer inverse(int member2) {
+			for(Map.Entry<Integer, Integer> entry : pairs.entrySet()) {
+				if(entry.getValue() == member2) {
+					return entry.getKey();
+				}
+			}
+			return null;
+		}
+	}
+
+	//the members of two unions paired by their identical attributes, when each one is the only best match of the other, i.e., { type: 'set-form-errors'; errors } with itself
+	//and { type: 'set-connection-string-state'; newState } with { type: 'set-connection-form-state'; newState }, but not { type: 'set-connection-string-error'; errorMessage }
+	//with { type: 'set-enable-editing-connection-string'; enableEditing }, which share no identical attribute (compass 199d4255), then the remaining members with the same
+	//attribute names, when no other remaining member has them
+	private static UnionMemberPairs pairUnionMembers(Map<Integer, List<UMLAttribute>> members1, Map<Integer, List<UMLAttribute>> members2) {
+		Map<Integer, Integer> pairs = new LinkedHashMap<>();
+		for(Map.Entry<Integer, List<UMLAttribute>> member1 : members1.entrySet()) {
+			Integer best2 = bestUnionMember(member1.getValue(), members2);
+			if(best2 != null && member1.getKey().equals(bestUnionMember(members2.get(best2), members1))) {
+				pairs.put(member1.getKey(), best2);
+			}
+		}
+		Map<Set<String>, List<Integer>> remaining1 = new LinkedHashMap<>();
+		for(Map.Entry<Integer, List<UMLAttribute>> member1 : members1.entrySet()) {
+			if(!pairs.containsKey(member1.getKey())) {
+				remaining1.computeIfAbsent(attributeNames(member1.getValue()), k -> new ArrayList<>()).add(member1.getKey());
+			}
+		}
+		Map<Set<String>, List<Integer>> remaining2 = new LinkedHashMap<>();
+		for(Map.Entry<Integer, List<UMLAttribute>> member2 : members2.entrySet()) {
+			if(!pairs.containsValue(member2.getKey())) {
+				remaining2.computeIfAbsent(attributeNames(member2.getValue()), k -> new ArrayList<>()).add(member2.getKey());
+			}
+		}
+		for(Map.Entry<Set<String>, List<Integer>> names : remaining1.entrySet()) {
+			List<Integer> others = remaining2.get(names.getKey());
+			if(names.getValue().size() == 1 && others != null && others.size() == 1) {
+				pairs.put(names.getValue().get(0), others.get(0));
+			}
+		}
+		return new UnionMemberPairs(pairs);
+	}
+
+	//the only member of the other union with the most identical attributes, or null when none has any or several have as many
+	private static Integer bestUnionMember(List<UMLAttribute> member, Map<Integer, List<UMLAttribute>> otherMembers) {
+		Integer best = null;
+		int max = 0;
+		boolean unique = false;
+		for(Map.Entry<Integer, List<UMLAttribute>> otherMember : otherMembers.entrySet()) {
+			int identical = 0;
+			for(UMLAttribute attribute : member) {
+				for(UMLAttribute otherAttribute : otherMember.getValue()) {
+					if(attribute.getName().equals(otherAttribute.getName()) && attribute.getType() != null && attribute.getType().equals(otherAttribute.getType())) {
+						identical++;
+						break;
+					}
+				}
+			}
+			if(identical > max) {
+				max = identical;
+				best = otherMember.getKey();
+				unique = true;
+			}
+			else if(identical == max && identical > 0) {
+				unique = false;
+			}
+		}
+		return unique ? best : null;
+	}
+
+	private static Set<String> attributeNames(List<UMLAttribute> member) {
+		Set<String> names = new TreeSet<>();
+		for(UMLAttribute attribute : member) {
+			names.add(attribute.getName());
+		}
+		return names;
 	}
 
 	//a C/C++ function defined in a branch of a conditional group, whose counterpart in a sibling branch is matched with a function of the same name
@@ -2260,7 +2429,30 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 	}
 
 	public boolean samePackage() {
-		return originalClass.getPackageName().equals(nextClass.getPackageName());
+		if(!originalClass.getPackageName().equals(nextClass.getPackageName()))
+			return false;
+		//the package of a TypeScript or JavaScript class is the name of its file, so the classes of same-named files in different directories, i.e., output.js, are in different modules,
+		//unless the file itself moved, i.e., with its folder (Move Source Folder)
+		String file1 = originalClass.getSourceFile();
+		String file2 = nextClass.getSourceFile();
+		if(modelDiff != null && PathFileUtils.isTypeScriptFile(file1) && PathFileUtils.isTypeScriptFile(file2) && !directory(file1).equals(directory(file2))) {
+			return !containsFile(modelDiff.getChildModel(), file1) && !containsFile(modelDiff.getParentModel(), file2);
+		}
+		return true;
+	}
+
+	private static String directory(String filePath) {
+		return filePath.contains("/") ? filePath.substring(0, filePath.lastIndexOf('/')) : "";
+	}
+
+	private static boolean containsFile(UMLModel model, String filePath) {
+		if(model == null)
+			return false;
+		for(UMLClass umlClass : model.getClassList()) {
+			if(umlClass.getSourceFile().equals(filePath))
+				return true;
+		}
+		return false;
 	}
 
 	protected boolean differentParameterNames(UMLOperation operation1, UMLOperation operation2) {
@@ -2307,6 +2499,39 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 			}
 		}
 		return false;
+	}
+
+	//a function of the class (module) moved into a function of the same class as a nested function, the opposite of checkForNestedOperationsMovedToContainer,
+	//i.e., the functions wrapped in the extracted function applyDecs2203Factory() { function memberDec(...) {...} ... }, before they are checked as inlined to the extracted function
+	private void checkForOperationsMovedToNestedOperations(List<UMLOperationBodyMapper> extractedBodyMappers) throws RefactoringMinerTimedOutException {
+		if(modelDiff == null || removedOperations.isEmpty()) {
+			return;
+		}
+		List<UMLOperation> containers = new ArrayList<>(addedOperations);
+		for(UMLOperationBodyMapper mapper : extractedBodyMappers) {
+			if(mapper.getOperation2() != null && !containers.contains(mapper.getOperation2())) {
+				containers.add(mapper.getOperation2());
+			}
+		}
+		for(UMLOperation removedOperation : new ArrayList<>(removedOperations)) {
+			for(UMLOperation container : containers) {
+				MoveOperationRefactoring refactoring = null;
+				for(UMLOperation nestedOperation : container.getNestedOperations()) {
+					if(nestedOperation.equalSignature(removedOperation)) {
+						refactoring = modelDiff.operationMovedToNestedOperation(removedOperation, nestedOperation, this);
+						if(refactoring != null) {
+							break;
+						}
+					}
+				}
+				if(refactoring != null) {
+					refactorings.add(refactoring);
+					refactorings.addAll(refactoring.getBodyMapper().getRefactorings());
+					removedOperations.remove(removedOperation);
+					break;
+				}
+			}
+		}
 	}
 
 	//a nested function moved out of the function nesting it to the class (module), with the same Move Method logic as for a nested function of a moved method,
@@ -2545,6 +2770,78 @@ public abstract class UMLClassBaseDiff extends UMLAbstractClassDiff implements C
 			return false;
 		}
 		return true;
+	}
+
+	//the added operation is called, directly or through other added operations, by an added variant of the operation in a sibling preprocessor branch
+	private boolean calledByAddedVariant(UMLOperation addedOperation, UMLOperation operation) {
+		List<UMLOperation> reached = new ArrayList<>();
+		for(UMLOperation variant : addedOperations) {
+			if(variant != addedOperation && variant.getName().equals(operation.getName()) && operation.inSiblingPreprocessorBranch(variant)) {
+				reached.add(variant);
+			}
+		}
+		for(int i = 0; i < reached.size(); i++) {
+			UMLOperation caller = reached.get(i);
+			if(containCallToOperation(addedOperation, caller)) {
+				return true;
+			}
+			for(UMLOperation called : addedOperations) {
+				if(!reached.contains(called) && containCallToOperation(called, caller)) {
+					reached.add(called);
+				}
+			}
+		}
+		return false;
+	}
+
+	//the added operation is the extracted operation of an Extract Method refactoring, which explains its statements
+	private boolean extractedOperation(UMLOperation addedOperation) {
+		for(Refactoring r : refactorings) {
+			if(r instanceof ExtractOperationRefactoring extract && extract.getExtractedOperation() == addedOperation) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//a statement removed from the operation and found in the added operation, either unchanged or with expressions replaced by the parameters of the added operation,
+	//i.e., tsk->stack replaced by rh in __free_pages(virt_to_page(rh), THREAD_SIZE_ORDER); of thread_stack_free_rcu(struct rcu_head *rh)
+	private static boolean movedStatementToAddedOperation(AbstractCodeMapping mapping, UMLOperationBodyMapper source, UMLOperation addedOperation) {
+		AbstractCodeFragment fragment1 = mapping.getFragment1();
+		if(!source.getNonMappedLeavesT1().contains(fragment1) && !source.getNonMappedInnerNodesT1().contains(fragment1)) {
+			return false;
+		}
+		CodeElementType type = fragment1.getLocationInfo().getCodeElementType();
+		if(type == CodeElementType.BLOCK || type == CodeElementType.BREAK_STATEMENT || type == CodeElementType.CONTINUE_STATEMENT || type == CodeElementType.THROW_STATEMENT) {
+			return false;
+		}
+		if(type == CodeElementType.RETURN_STATEMENT && RETURN_WITHOUT_VALUE_OR_LITERAL.matcher(fragment1.getString().strip()).matches()) {
+			return false;
+		}
+		List<VariableDeclaration> declarations = fragment1.getVariableDeclarations();
+		if(declarations.size() > 0 && declarations.stream().allMatch(declaration -> declaration.getInitializer() == null)) {
+			return false;
+		}
+		if(mapping.isExact()) {
+			return true;
+		}
+		List<String> parameterNames = addedOperation.getParameterNameList();
+		return !mapping.getReplacements().isEmpty() && mapping.getReplacements().stream().allMatch(replacement -> parameterNames.contains(replacedPart(replacement)));
+	}
+
+	//the part of the replacement after the change, without the code it shares with the part before, i.e., rh in virt_to_page(tsk->stack) -> virt_to_page(rh)
+	private static String replacedPart(Replacement replacement) {
+		String before = replacement.getBefore();
+		String after = replacement.getAfter();
+		int prefix = 0;
+		while(prefix < before.length() && prefix < after.length() && before.charAt(prefix) == after.charAt(prefix)) {
+			prefix++;
+		}
+		int suffix = 0;
+		while(suffix < before.length() - prefix && suffix < after.length() - prefix && before.charAt(before.length() - 1 - suffix) == after.charAt(after.length() - 1 - suffix)) {
+			suffix++;
+		}
+		return after.substring(prefix, after.length() - suffix);
 	}
 
 	//the variants of a C/C++ function in sibling preprocessor branches have the same signature, so a removed variant is paired only with the added variant

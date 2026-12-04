@@ -12,7 +12,6 @@ import java.util.Set;
 
 import org.eclipse.cdt.core.dom.ast.IASTCompoundStatement;
 import org.eclipse.cdt.core.dom.ast.IASTParameterDeclaration;
-import org.eclipse.cdt.core.dom.ast.IASTStandardFunctionDeclarator;
 import org.eclipse.cdt.core.dom.ast.cpp.ICPPASTFunctionDeclarator;
 import org.eclipse.cdt.core.dom.ast.cpp.ICPPASTLambdaExpression;
 import org.eclipse.jdt.core.dom.Block;
@@ -57,17 +56,17 @@ import gr.uom.java.xmi.CppFileProcessor;
 import gr.uom.java.xmi.LocationInfo;
 import gr.uom.java.xmi.LocationInfo.CodeElementType;
 import gr.uom.java.xmi.diff.CodeRange;
-import gr.uom.java.xmi.LocationInfoProvider;
 import gr.uom.java.xmi.UMLAnonymousClass;
 import gr.uom.java.xmi.UMLAttribute;
 import gr.uom.java.xmi.UMLClass;
+import gr.uom.java.xmi.UMLTypeAlias;
 import gr.uom.java.xmi.UMLComment;
 import gr.uom.java.xmi.UMLOperation;
 import gr.uom.java.xmi.UMLParameter;
 import gr.uom.java.xmi.UMLType;
 import gr.uom.java.xmi.VariableDeclarationContainer;
 
-public class LambdaExpressionObject implements VariableDeclarationContainer, LocationInfoProvider {
+public class LambdaExpressionObject implements VariableDeclarationContainer {
 	private LocationInfo locationInfo;
 	private OperationBody body;
 	private AbstractExpression expression;
@@ -80,8 +79,9 @@ public class LambdaExpressionObject implements VariableDeclarationContainer, Loc
 	//the functions declared in the body of a TypeScript lambda, which are modeled as nested operations instead of statements
 	private List<UMLOperation> nestedOperations = new ArrayList<UMLOperation>();
 	private List<UMLClass> nestedClasses = List.of();
+	private List<UMLTypeAlias> typeAliases = List.of();
 	private final Constants LANG;
-	
+
 	public LambdaExpressionObject(LangCompilationUnit cu, String sourceFolder, String filePath, LangLambdaExpression lambda, VariableDeclarationContainer owner, Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent) {
 		this.owner = owner;
 		this.asString = LangVisitor.stringify(lambda);
@@ -302,7 +302,7 @@ public class LambdaExpressionObject implements VariableDeclarationContainer, Loc
 			}
 		}
 		else if(body instanceof Swc4jAstBlockStmt blockStatement) {
-			this.body = new TypeScriptOperationBody(sourceFolder, filePath, blockStatement, this, activeVariableDeclarations, fileContent);
+			this.body = new TypeScriptOperationBody(sourceFolder, filePath, blockStatement, this, activeVariableDeclarations, fileContent, typeDeclarations);
 		}
 	}
 
@@ -348,7 +348,7 @@ public class LambdaExpressionObject implements VariableDeclarationContainer, Loc
 		}
 		Optional<Swc4jAstBlockStmt> body = function.getBody();
 		if(body.isPresent()) {
-			this.body = new TypeScriptOperationBody(sourceFolder, filePath, body.get(), this, activeVariableDeclarations, fileContent);
+			this.body = new TypeScriptOperationBody(sourceFolder, filePath, body.get(), this, activeVariableDeclarations, fileContent, typeDeclarations);
 		}
 	}
 
@@ -542,6 +542,18 @@ public class LambdaExpressionObject implements VariableDeclarationContainer, Loc
 
 	public List<UMLClass> getNestedClasses() {
 		return nestedClasses;
+	}
+
+	//the type aliases declared in the lambda, when they are not type aliases of the module (see ModuleContainer.addNestedClassesDeclaredInCallbacks)
+	public void addTypeAlias(UMLTypeAlias typeAlias) {
+		if(typeAliases.isEmpty()) {
+			typeAliases = new ArrayList<UMLTypeAlias>();
+		}
+		typeAliases.add(typeAlias);
+	}
+
+	public List<UMLTypeAlias> getTypeAliases() {
+		return typeAliases;
 	}
 
 	public String getString() {

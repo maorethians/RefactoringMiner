@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import gr.uom.java.xmi.decomposition.AbstractCall;
+import gr.uom.java.xmi.decomposition.AbstractCodeFragment;
 import gr.uom.java.xmi.decomposition.AbstractExpression;
 import gr.uom.java.xmi.decomposition.AbstractStatement;
 import gr.uom.java.xmi.decomposition.AnonymousClassDeclarationObject;
@@ -22,8 +23,8 @@ import gr.uom.java.xmi.decomposition.VariableDeclaration;
 import gr.uom.java.xmi.diff.UMLAbstractClassDiff;
 import gr.uom.java.xmi.diff.UMLModelDiff;
 
-public interface VariableDeclarationContainer extends LocationInfoProvider, CommentProvider, AnnotationProvider {
-	
+public interface VariableDeclarationContainer extends CommentProvider, AnnotationProvider {
+
 	default List<VariableDeclaration> getAllVariableDeclarations() {
 		OperationBody operationBody = getBody();
 		if(operationBody != null) {
@@ -316,6 +317,21 @@ public interface VariableDeclarationContainer extends LocationInfoProvider, Comm
 		if(expression != null) {
 			if(expression.getLambdas().size() > 0 && expression.getLambdas().get(0).getBody() != null) {
 				return expression.getLambdas().get(0).getBody().stringRepresentation();
+			}
+		}
+		return Collections.emptyList();
+	}
+
+	default List<AbstractCodeFragment> getLeaves() {
+		OperationBody operationBody = getBody();
+		if(operationBody != null) {
+			return operationBody.getCompositeStatement().getLeaves();
+		}
+		AbstractExpression expression = getDefaultExpression();
+		if(expression != null) {
+			List<LambdaExpressionObject> lambdas = expression.getLambdas();
+			if(lambdas.size() > 0 && lambdas.get(0).getBody() != null) {
+				return lambdas.get(0).getBody().getCompositeStatement().getLeaves();
 			}
 		}
 		return Collections.emptyList();

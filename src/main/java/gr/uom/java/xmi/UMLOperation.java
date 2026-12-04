@@ -1,6 +1,7 @@
 package gr.uom.java.xmi;
 
 import gr.uom.java.xmi.annotation.source.MethodSourceAnnotation;
+import gr.uom.java.xmi.decomposition.AbstractCodeFragment;
 import gr.uom.java.xmi.decomposition.AbstractCall;
 import gr.uom.java.xmi.decomposition.AbstractExpression;
 import gr.uom.java.xmi.decomposition.AbstractStatement;
@@ -32,7 +33,7 @@ import java.util.Set;
 import org.refactoringminer.util.AstUtils;
 import org.refactoringminer.util.PathFileUtils;
 
-public class UMLOperation implements Comparable<UMLOperation>, Serializable, VariableDeclarationContainer, AnnotationProvider, TypeParameterProvider {
+public class UMLOperation implements Comparable<UMLOperation>, Serializable, VariableDeclarationContainer, TypeParameterProvider {
 	private LocationInfo locationInfo;
 	private String name;
 	private Visibility visibility;
@@ -73,6 +74,8 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 	private List<UMLOperation> nestedOperations;
 	private List<UMLImport> nestedImports;
 	private List<UMLClass> nestedClasses;
+	//the type aliases declared in the body, i.e., type Step = (node: Node) => void declared in a TypeScript function
+	private List<UMLTypeAlias> typeAliases = List.of();
 	private final Constants LANG;
 	private boolean importsTestCase;
 	private Optional<UMLType> receiver;
@@ -139,6 +142,17 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 		return nestedClasses;
 	}
 
+	public void addTypeAlias(UMLTypeAlias typeAlias) {
+		if(typeAliases.isEmpty()) {
+			typeAliases = new ArrayList<UMLTypeAlias>();
+		}
+		typeAliases.add(typeAlias);
+	}
+
+	public List<UMLTypeAlias> getTypeAliases() {
+		return typeAliases;
+	}
+
 	public void setReceiver(UMLType type) {
 		this.receiver = Optional.of(type);
 	}
@@ -183,17 +197,42 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 		}
 		else if(matchingOperations.size() > 1) {
 			int minDistance = StringDistance.editDistance(matchingOperations.get(0).toString(), operation.toString());
+			int minBodyDistance = bodyDistance(matchingOperations.get(0), operation);
 			UMLOperation matchingOperation = matchingOperations.get(0);
 			for(int i=1; i<matchingOperations.size(); i++) {
 				int distance = StringDistance.editDistance(matchingOperations.get(i).toString(), operation.toString());
-				if(distance < minDistance) {
+				int bodyDistance = bodyDistance(matchingOperations.get(i), operation);
+				//the nested operations with the same signature, i.e., the functions assigned to get in get = function () {...}, are told apart by their bodies
+				if(distance < minDistance || (distance == minDistance && bodyDistance < minBodyDistance)) {
 					minDistance = distance;
+					minBodyDistance = bodyDistance;
 					matchingOperation = matchingOperations.get(i);
 				}
 			}
 			return matchingOperation;
 		}
 		return null;
+	}
+
+	private static int bodyDistance(UMLOperation operation1, UMLOperation operation2) {
+		if(operation1.getBody() == null || operation2.getBody() == null) {
+			return 0;
+		}
+		//the statements are compared by their text, which does not depend on the indentation, i.e., the functions wrapped in another function
+		String body1 = bodyText(operation1);
+		String body2 = bodyText(operation2);
+		if(body1.equals(body2)) {
+			return 0;
+		}
+		return 1 + StringDistance.editDistance(body1, body2);
+	}
+
+	private static String bodyText(UMLOperation operation) {
+		StringBuilder sb = new StringBuilder();
+		for(AbstractCodeFragment leaf : operation.getBody().getCompositeStatement().getLeaves()) {
+			sb.append(leaf.getString());
+		}
+		return sb.toString();
 	}
 
 	public String getActualSignature() {
@@ -207,7 +246,7 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 	public List<UMLTypeParameter> getTypeParameters() {
 		return typeParameters;
 	}
-	
+
 	public void addTypeParameter(UMLTypeParameter typeParameter) {
 		typeParameters.add(typeParameter);
 	}
@@ -471,12 +510,23 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 		return false;
 	}
 
+	//false when a Java file imports no test framework (JUnit 3, 4, 5 or TestNG), so its set-up and tear-down annotations belong to another framework,
+	//i.e., the @Before and @After advice of an AspectJ aspect importing org.aspectj.lang.annotation.Before (MySpringBoot 770a22e2)
+	private boolean testFrameworkImported = true;
+
+	public void setTestFrameworkImported(boolean testFrameworkImported) {
+		this.testFrameworkImported = testFrameworkImported;
+	}
+
 	public boolean hasSetUpAnnotation() {
 		for(UMLAnnotation annotation : annotations) {
 			//JUnit 4
-			if(annotation.getTypeName().equals("Before") || annotation.getTypeName().equals("BeforeClass") ||
+			if((annotation.getTypeName().equals("Before") || annotation.getTypeName().equals("BeforeClass") ||
 					//JUnit 5
-					annotation.getTypeName().equals("BeforeEach") || annotation.getTypeName().equals("BeforeAll")) {
+					annotation.getTypeName().equals("BeforeEach") || annotation.getTypeName().equals("BeforeAll") ||
+					//TestNG
+					annotation.getTypeName().equals("BeforeMethod") || annotation.getTypeName().equals("BeforeTest") ||
+					annotation.getTypeName().equals("BeforeSuite") || annotation.getTypeName().equals("BeforeGroups")) && testFrameworkImported) {
 				return true;
 			}
 			if(LANG.equals(Constants.PYTHON) && isPytestFixture(annotation)) {
@@ -507,9 +557,12 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 	public boolean hasTearDownAnnotation() {
 		for(UMLAnnotation annotation : annotations) {
 			//JUnit 4
-			if(annotation.getTypeName().equals("After") || annotation.getTypeName().equals("AfterClass") ||
+			if((annotation.getTypeName().equals("After") || annotation.getTypeName().equals("AfterClass") ||
 					//JUnit 5
-					annotation.getTypeName().equals("AfterEach") || annotation.getTypeName().equals("AfterAll")) {
+					annotation.getTypeName().equals("AfterEach") || annotation.getTypeName().equals("AfterAll") ||
+					//TestNG
+					annotation.getTypeName().equals("AfterMethod") || annotation.getTypeName().equals("AfterTest") ||
+					annotation.getTypeName().equals("AfterSuite") || annotation.getTypeName().equals("AfterGroups")) && testFrameworkImported) {
 				return true;
 			}
 			if(LANG.equals(Constants.PYTHON) && isPytestFixture(annotation)) {
@@ -683,12 +736,6 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 		return variableDeclarationMap;
 	}
 
-	public double builderStatementRatio() {
-		if(operationBody != null)
-			return operationBody.builderStatementRatio();
-		return 0;
-	}
-
 	public int statementCount() {
 		if(operationBody != null)
 			return operationBody.statementCount();
@@ -808,7 +855,18 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 				equalTypeParameters(operation) && equalReturnParameter(operation) && this.getParameterTypeList().equals(operation.getParameterTypeList());
 	}
 
+	//whether the qualified name ends with the name after its last ::, i.e., A::f and f
+	private static boolean qualifiedName(String qualifiedName, String name) {
+		return qualifiedName.endsWith(name) && qualifiedName.length() >= name.length() + 2 &&
+				qualifiedName.startsWith("::", qualifiedName.length() - name.length() - 2) && !name.startsWith(":") && !name.contains("::");
+	}
+
 	public boolean equalSignature(UMLOperation operation) {
+		//the name is compared first, since most compared operations have different names, i.e., when an operation is searched among the mappers of all classes
+		boolean equalName = this.name.equals(operation.name) || qualifiedName(this.name, operation.name) || qualifiedName(operation.name, this.name);
+		if(!equalName) {
+			return false;
+		}
 		List<UMLType> thisParameterTypeList = this.getParameterTypeList();
 		List<UMLType> otherParameterTypeList = operation.getParameterTypeList();
 		boolean equalParameterTypes = thisParameterTypeList.equals(otherParameterTypeList);
@@ -845,18 +903,7 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 				equalReturnParameter = true;
 			}
 		}
-		boolean equalName = this.name.equals(operation.name);
-		if(this.name.contains("::") && !operation.name.contains("::")) {
-			String lastName = this.name.substring(this.name.lastIndexOf("::") + 2, this.name.length());
-			if(operation.name.equals(lastName))
-				equalName = true;
-		}
-		else if(!this.name.contains("::") && operation.name.contains("::")) {
-			String lastName = operation.name.substring(operation.name.lastIndexOf("::") + 2, operation.name.length());
-			if(this.name.equals(lastName))
-				equalName = true;
-		}
-		return equalName && equalTypeParameters(operation) && (equalParameterTypes || compatibleParameterTypes) && equalReturnParameter;
+		return equalTypeParameters(operation) && (equalParameterTypes || compatibleParameterTypes) && equalReturnParameter;
 	}
 
 	public boolean equalSignatureRelaxedReturnType(UMLOperation operation) {
@@ -1416,7 +1463,7 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 		if(this == o) {
             return true;
         }
-		
+
 		if(o instanceof UMLOperation) {
 			UMLOperation operation = (UMLOperation)o;
 			boolean thisEmptyBody = emptyBodyOrNoBody();
@@ -1606,7 +1653,7 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 		sb.append(")");
 		return sb.toString();
 	}
-	
+
 	public int compareTo(UMLOperation operation) {
 		return this.toString().compareTo(operation.toString());
 	}
@@ -1619,7 +1666,7 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 		return normalized;
 	}
 
-	public boolean testMethodCheck(UMLOperation operation) { 
+	public boolean testMethodCheck(UMLOperation operation) {
 		boolean thisIsTestCase = this.hasTestAnnotation() || (this.importsTestCase && this.name.startsWith("test"));
 		boolean otherIsTestCase = operation.hasTestAnnotation() || (operation.importsTestCase && operation.getName().startsWith("test"));
 		if(thisIsTestCase && !otherIsTestCase && !operation.hasParameterizedTestAnnotation() && !operation.containsAssertion())
@@ -1655,7 +1702,13 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 				return true;
 			}
 		}
-		return thisParameterTypeList.equals(otherParameterTypeList) && this.typeParameters.equals(operation.typeParameters);
+		return thisParameterTypeList.equals(otherParameterTypeList) && (this.typeParameters.equals(operation.typeParameters) || pythonOperations(operation));
+	}
+
+	//the PEP 695 type parameters of Python functions are types, which Python signatures do not compare, as a module-level TypeVar can become a type parameter,
+	//i.e., @overload def slotted(_cls: _ClsT, ...) -> _ClsT: ... -> @overload def slotted[ClsT: type](_cls: ClsT, ...) -> ClsT: ...
+	private boolean pythonOperations(UMLOperation operation) {
+		return PathFileUtils.isPythonFile(this.getLocationInfo().getFilePath()) && PathFileUtils.isPythonFile(operation.getLocationInfo().getFilePath());
 	}
 
 	private boolean typeParameterToTypeArgumentMatch(UMLOperation operation, Map<UMLTypeParameter, UMLType> typeParameterToTypeArgumentMap) {
@@ -1680,6 +1733,8 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 	}
 
 	private boolean equalTypeParameters(UMLOperation operation) {
+		if(pythonOperations(operation))
+			return true;
 		if(!this.typeParameters.equals(operation.typeParameters) && this.typeParameters.size() == operation.typeParameters.size()) {
 			return this.equalReturnParameter(operation) && this.equalParameterTypes(operation);
 		}
@@ -1693,11 +1748,11 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 	private boolean overloadedParameterTypes(UMLOperation operation) {
 		return this.getParameterTypeList().containsAll(operation.getParameterTypeList()) || operation.getParameterTypeList().containsAll(this.getParameterTypeList());
 	}
-	
+
 	public boolean replacedParameterTypes(UMLOperation operation) {
 		List<UMLType> thisParameterTypes = this.getParameterTypeList();
 		List<UMLType> otherParameterTypes = operation.getParameterTypeList();
-		
+
 		if(thisParameterTypes.size() == otherParameterTypes.size() && thisParameterTypes.size() > 0) {
 			int commonParameterTypes = 0;
 			int differentParameterTypes = 0;
@@ -1902,8 +1957,8 @@ public class UMLOperation implements Comparable<UMLOperation>, Serializable, Var
 	}
 
 	public boolean commonNameTokensExceptForOne(UMLOperation other) {
-		String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(this.getName());
-		String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(other.getName());
+		String[] tokens1 = LeafType.splitCamelCase(this.getName());
+		String[] tokens2 = LeafType.splitCamelCase(other.getName());
 		if(tokens1.length > tokens2.length && tokens2.length > 1) {
 			int commonTokens = 0;
 			for(int i=0; i<tokens1.length; i++) {

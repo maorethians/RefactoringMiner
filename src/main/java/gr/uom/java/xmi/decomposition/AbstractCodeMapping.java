@@ -860,8 +860,9 @@ public abstract class AbstractCodeMapping implements LeafMappingProvider {
 				}
 				if((variableName.equals(after) && initializer != null) || comprehensionMatch) {
 					checkForAliasedVariable(initializer, replacement, nonMappedLeavesT2, classDiff, insideExtractedOrInlinedMethod);
-					if(comprehensionMatch || initializer.toString().equals(before) || initializer.toString().replaceAll("\s", "").equals(before.replaceAll("\s", "")) ||
+					if(comprehensionMatch || initializer.toString().equals(before) || initializer.toString().replace("\s", "").equals(before.replace("\s", "")) ||
 							initializer.toString().equals(LANG2.THIS_DOT + before) ||
+							nonNullAssertionMatch(initializer, before, LANG2) ||
 							overlappingExtractVariable(initializer, before, nonMappedLeavesT2, insideExtractedOrInlinedMethod, refactorings) ||
 							initializer.toString().equals("(" + declaration.getType() + ")" + before) ||
 							ternaryMatch(initializer, before) ||
@@ -1240,6 +1241,9 @@ public abstract class AbstractCodeMapping implements LeafMappingProvider {
 					//check if operation1 has anonymous with equal signature
 					if(anonymousClass != null) {
 						for(UMLAnonymousClass otherAnonymousClass : operation1.getAnonymousClassList()) {
+							if(!declaredInReplacedExpression(otherAnonymousClass, getFragment1(), before)) {
+								continue;
+							}
 							UMLAnonymousClassDiff anonymousClassDiff = new UMLAnonymousClassDiff(otherAnonymousClass, anonymousClass, classDiff, classDiff != null ? classDiff.getModelDiff() : null);
 							anonymousClassDiff.process();
 							List<UMLOperationBodyMapper> matchedOperationMappers = anonymousClassDiff.getOperationBodyMapperList();
@@ -1253,6 +1257,9 @@ public abstract class AbstractCodeMapping implements LeafMappingProvider {
 				else {
 					//check if operation2 has anonymous with equal signature
 					for(UMLAnonymousClass otherAnonymousClass : operation2.getAnonymousClassList()) {
+						if(!declaredInReplacedExpression(otherAnonymousClass, getFragment2(), before)) {
+							continue;
+						}
 						UMLAnonymousClassDiff anonymousClassDiff = new UMLAnonymousClassDiff(anonymousClass, otherAnonymousClass, classDiff, classDiff != null ? classDiff.getModelDiff() : null);
 						anonymousClassDiff.process();
 						List<UMLOperationBodyMapper> matchedOperationMappers = anonymousClassDiff.getOperationBodyMapperList();
@@ -1262,6 +1269,17 @@ public abstract class AbstractCodeMapping implements LeafMappingProvider {
 						}
 					}
 				}
+			}
+		}
+		return false;
+	}
+
+	//the anonymous class matched with the one of the variable initializer must be declared in the replaced expression of the mapped statement,
+	//i.e., Runnable r = new Runnable() {...}; exec(r); -> exec(new Runnable() {...}), never in another statement of the container
+	private static boolean declaredInReplacedExpression(UMLAnonymousClass anonymousClass, AbstractCodeFragment fragment, String replacedExpression) {
+		for(AnonymousClassDeclarationObject anonymousDeclaration : fragment.getAnonymousClassDeclarations()) {
+			if(anonymousDeclaration.getLocationInfo().equals(anonymousClass.getLocationInfo()) && replacedExpression.contains(anonymousDeclaration.toString())) {
+				return true;
 			}
 		}
 		return false;
@@ -1438,6 +1456,7 @@ public abstract class AbstractCodeMapping implements LeafMappingProvider {
 				if(variableName.equals(before) && initializer != null) {
 					if(initializer.toString().equals(after) ||
 							initializer.toString().equals(LANG1.THIS_DOT + after) ||
+							nonNullAssertionMatch(initializer, after, LANG1) ||
 							overlappingExtractVariable(initializer, after, nonMappedLeavesT2, insideExtractedOrInlinedMethod, refactorings) ||
 							initializer.toString().equals("(" + declaration.getType() + ")" + after) ||
 							ternaryMatch(initializer, after) ||
@@ -1918,8 +1937,8 @@ public abstract class AbstractCodeMapping implements LeafMappingProvider {
 	}
 
 	private boolean fieldAccessReplacedWithGetter(AbstractExpression initializer, String replacedExpression) {
-		String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(initializer.getString());
-		String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(replacedExpression);
+		String[] tokens1 = LeafType.splitCamelCase(initializer.getString());
+		String[] tokens2 = LeafType.splitCamelCase(replacedExpression);
 		if(tokens1.length == tokens2.length) {
 			int matchingTokens = 0;
 			for(int i=0; i<tokens1.length; i++) {
@@ -1990,6 +2009,17 @@ public abstract class AbstractCodeMapping implements LeafMappingProvider {
 			if(replacedExpression.startsWith(type + LANG2.METHOD_REFERENCE + "new")) {
 				return true;
 			}
+		}
+		return false;
+	}
+
+	//the non-null assertion is erased at runtime, i.e., dynamicTable[j] -> val toEvict = dynamicTable[j]!! in Kotlin, or expr -> const x = expr! in TypeScript
+	private static boolean nonNullAssertionMatch(AbstractExpression initializer, String replacedExpression, Constants lang) {
+		if(lang.equals(Constants.KOTLIN)) {
+			return initializer.toString().equals(replacedExpression + "!!");
+		}
+		if(lang.equals(Constants.TYPESCRIPT)) {
+			return initializer.toString().equals(replacedExpression + "!");
 		}
 		return false;
 	}
@@ -2127,8 +2157,8 @@ public abstract class AbstractCodeMapping implements LeafMappingProvider {
 				return true;
 			}
 			if(initializerInvocation.identicalExpression(replacementInvocation) && initializerInvocation.equalArguments(replacementInvocation) && !initializerInvocation.getName().equals(replacementInvocation.getName())) {
-				String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(initializerInvocation.getName());
-				String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(replacementInvocation.getName());
+				String[] tokens1 = LeafType.splitCamelCase(initializerInvocation.getName());
+				String[] tokens2 = LeafType.splitCamelCase(replacementInvocation.getName());
 				Set<String> commonTokens = new LinkedHashSet<>();
 				for(String token1 : tokens1) {
 					for(String token2 : tokens2) {

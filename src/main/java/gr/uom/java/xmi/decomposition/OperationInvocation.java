@@ -6,6 +6,7 @@ import gr.uom.java.xmi.LocationInfo;
 import gr.uom.java.xmi.LocationInfo.CodeElementType;
 import gr.uom.java.xmi.UMLAbstractClass;
 import gr.uom.java.xmi.UMLClass;
+import gr.uom.java.xmi.UMLModel;
 import gr.uom.java.xmi.UMLImport;
 import gr.uom.java.xmi.UMLOperation;
 import gr.uom.java.xmi.UMLParameter;
@@ -82,6 +83,14 @@ import com.caoccao.javet.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstIdentName;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstParenExpr;
+import com.caoccao.javet.swc4j.ast.enums.Swc4jAstUnaryOp;
+import com.caoccao.javet.swc4j.ast.expr.Swc4jAstCondExpr;
+import com.caoccao.javet.swc4j.ast.expr.Swc4jAstOptChainExpr;
+import com.caoccao.javet.swc4j.ast.expr.Swc4jAstSeqExpr;
+import com.caoccao.javet.swc4j.ast.expr.Swc4jAstTsAsExpr;
+import com.caoccao.javet.swc4j.ast.expr.Swc4jAstTsTypeAssertion;
+import com.caoccao.javet.swc4j.ast.expr.Swc4jAstUnaryExpr;
+import com.caoccao.javet.swc4j.ast.expr.lit.Swc4jAstNull;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstSuperPropExpr;
 import com.caoccao.javet.swc4j.ast.expr.Swc4jAstTsNonNullExpr;
 import com.caoccao.javet.swc4j.ast.interfaces.ISwc4jAstCallee;
@@ -197,6 +206,15 @@ public class OperationInvocation extends AbstractCall {
 		if (methodInvocation.getExpression() != null) {
 			processExpression(methodInvocation.getExpression(), newSubExpressions());
 		}
+	}
+
+	//a read of a Python property, i.e., self.model_call_budget_seconds for a @property method, is a call to it without arguments
+	public OperationInvocation(LangCompilationUnit cu, String sourceFolder, String filePath, LangFieldAccess propertyRead, VariableDeclarationContainer container, String fileContent) {
+		super(cu, sourceFolder, filePath, propertyRead, CodeElementType.METHOD_INVOCATION, container);
+		this.methodName = propertyRead.getName().getIdentifier();
+		this.expression = LangVisitor.stringify(propertyRead.getExpression());
+		this.numberOfArguments = 0;
+		this.arguments = new ArrayList<>();
 	}
 
 	private List<String> newSubExpressions() {
@@ -395,6 +413,12 @@ public class OperationInvocation extends AbstractCall {
 				equalName = true;
 		}
 		if(!equalName && !constructorCall) {
+    		return false;
+    	}
+    	//a function of a TypeScript or JavaScript module is called on the property of an object only when the file of the caller imports it, i.e., this.props.toggleIsColumnstore(...)
+    	//of a component connected to the imported toggleIsColumnstore (compass 5f1e7cdb), but result.current.connect(connectionInfo) calls the connect of the hook result,
+    	//not the function connect of connections-store-redux.ts, which connections-store.spec.tsx does not import (compass 00209272)
+    	if(expression != null && expression.contains(".") && moduleFunction(operation, modelDiff) && !importedByCallerFile(operation, callerOperation, modelDiff)) {
     		return false;
     	}
     	Map<String, Set<VariableDeclaration>> variableDeclarationMap = callerOperation.variableDeclarationMap();
@@ -694,6 +718,33 @@ public class OperationInvocation extends AbstractCall {
 		return result;
 	}
 
+	private static boolean moduleFunction(VariableDeclarationContainer operation, UMLModelDiff modelDiff) {
+		if(modelDiff == null || !(operation instanceof UMLOperation) || !PathFileUtils.isTypeScriptFile(operation.getLocationInfo().getFilePath())) {
+			return false;
+		}
+		UMLAbstractClass childClass = modelDiff.findClassInChildModel(operation.getClassName());
+		UMLAbstractClass parentClass = modelDiff.findClassInParentModel(operation.getClassName());
+		return (childClass instanceof UMLClass class2 && class2.isModule() && class2.getOperations().contains(operation)) ||
+				(parentClass instanceof UMLClass class1 && class1.isModule() && class1.getOperations().contains(operation));
+	}
+
+	private static boolean importedByCallerFile(VariableDeclarationContainer operation, VariableDeclarationContainer callerOperation, UMLModelDiff modelDiff) {
+		String filePath = callerOperation.getLocationInfo().getFilePath();
+		String importedName = operation.getClassName() + "." + operation.getName();
+		for(UMLModel model : List.of(modelDiff.getParentModel(), modelDiff.getChildModel())) {
+			for(UMLClass umlClass : model.getClassList()) {
+				if(umlClass.isModule() && umlClass.getSourceFile().equals(filePath)) {
+					for(UMLImport imp : umlClass.getImportedTypes()) {
+						if(imp.getName().equals(importedName) || imp.getName().endsWith("/" + importedName)) {
+							return true;
+						}
+					}
+				}
+			}
+		}
+		return false;
+	}
+
 	private static boolean importMatch(UMLImport imp, VariableDeclarationContainer operation) {
 		if(operation.getClassName().endsWith(".__module__")) {
 			String classNameWithoutModule = operation.getClassName().substring(0, operation.getClassName().indexOf(".__module__"));
@@ -839,6 +890,9 @@ public class OperationInvocation extends AbstractCall {
 	    	}
 	    	UMLAbstractClass classInChildModel = modelDiff.findClassInChildModel(type1);
 	    	if(classInChildModel != null && classInChildModel instanceof UMLClass umlClass && umlClass.isTypeAlias()) {
+	    		return true;
+	    	}
+	    	if(modelDiff.isTypeAliasInParentModel(type1) || modelDiff.isTypeAliasInChildModel(type1)) {
 	    		return true;
 	    	}
     	}
@@ -1410,6 +1464,29 @@ public class OperationInvocation extends AbstractCall {
 		if(callee instanceof Swc4jAstCallExpr callExpr) {
 			callee = callExpr.getCallee();
 		}
+		//the function wrapped in parentheses, type assertions or the expressions of transpiled code is the function,
+		//i.e., fn in (fn as any)(args), fn!(args) and (0, fn)(args), and m in (Foo == null ? void 0 : Foo.m)() and (plugins?.m)(args)
+		boolean parenthesized = false;
+		while(true) {
+			if(callee instanceof Swc4jAstParenExpr parenExpr) {
+				parenthesized = true;
+				callee = parenExpr.getExpr();
+			}
+			else if(callee instanceof Swc4jAstTsAsExpr asExpr)
+				callee = asExpr.getExpr();
+			else if(callee instanceof Swc4jAstTsTypeAssertion assertion)
+				callee = assertion.getExpr();
+			else if(callee instanceof Swc4jAstTsNonNullExpr nonNullExpr)
+				callee = nonNullExpr.getExpr();
+			else if(callee instanceof Swc4jAstSeqExpr seqExpr && !seqExpr.getExprs().isEmpty())
+				callee = seqExpr.getExprs().get(seqExpr.getExprs().size() - 1);
+			else if(callee instanceof Swc4jAstOptChainExpr optChain && optChain.getBase() instanceof Swc4jAstMemberExpr memberExpr)
+				callee = memberExpr;
+			else if(callee instanceof Swc4jAstCondExpr condExpr && nullish(condExpr.getCons()))
+				callee = condExpr.getAlt();
+			else
+				break;
+		}
 		if(callee instanceof Swc4jAstMemberExpr memberExpr) {
 			ISwc4jAstMemberProp prop = memberExpr.getProp();
 			if(prop instanceof Swc4jAstPrivateName privateName)
@@ -1421,36 +1498,12 @@ public class OperationInvocation extends AbstractCall {
 			ISwc4jAstExpr receiver = memberExpr.getObj();
 			this.expression = TypeScriptVisitor.text(fileContent, receiver);
 		}
-		else if(callee instanceof Swc4jAstParenExpr parenExpr) {
-			ISwc4jAstExpr expr = parenExpr.getExpr();
-			if(expr instanceof Swc4jAstArrowExpr arrowExpr) {
-				//self-invoking asynchronous arrow function (also known as an Immediately Invoked Function Expression, or IIFE)
-			}
-			this.methodName = "";
-		}
 		else if(callee instanceof Swc4jAstIdent ident) {
 			this.methodName = ident.getSym();
 		}
-		else if(callee instanceof Swc4jAstTsNonNullExpr nonNullExpr) {
-			ISwc4jAstExpr expr = nonNullExpr.getExpr();
-			if(expr instanceof Swc4jAstMemberExpr memberExpr) {
-				ISwc4jAstMemberProp prop = memberExpr.getProp();
-				if(prop instanceof Swc4jAstPrivateName privateName)
-					this.methodName = privateName.getName();
-				else if(prop instanceof Swc4jAstIdentName ident)
-					this.methodName = ident.getSym();
-				else if(prop instanceof Swc4jAstComputedPropName propName)
-					this.methodName = TypeScriptVisitor.text(fileContent, propName.getExpr());
-				ISwc4jAstExpr receiver = memberExpr.getObj();
-				this.expression = TypeScriptVisitor.text(fileContent, receiver);
-			}
-			else if(expr instanceof Swc4jAstIdent ident) {
-				this.methodName = ident.getSym();
-			}
-			else if(expr instanceof Swc4jAstCallExpr) {
-				//f()!() is used to call a function that returns another function
-				this.methodName = "";
-			}
+		else if(callee instanceof Swc4jAstArrowExpr || callee instanceof Swc4jAstCallExpr) {
+			//self-invoking arrow function (also known as an Immediately Invoked Function Expression, or IIFE), and f()!() calling a function returned by a function
+			this.methodName = "";
 		}
 		else if(callee instanceof Swc4jAstImport astImport) {
 			Swc4jAstImportPhase phase = astImport.getPhase();
@@ -1467,11 +1520,19 @@ public class OperationInvocation extends AbstractCall {
 			else if(superProp instanceof Swc4jAstComputedPropName propName) {
 				propertyName = TypeScriptVisitor.text(fileContent, propName.getExpr());
 			}
-			this.methodName = "super." + propertyName;
+			//a call of a superclass method has super as its receiver, like in Java, so that it matches the method it calls,
+			//i.e., super.cancelSchedule(mute.id) calls cancelSchedule(id) of the superclass Scheduler (yuudachi e00f37b6)
+			this.methodName = propertyName;
+			this.expression = "super";
 		}
 		else if(callee instanceof Swc4jAstFnExpr functionExpr) {
 			//f()() is used to call a function that returns another function
 			this.methodName = "";
+		}
+		//any other function expression is named by its code, i.e., template.expression`BASE(REF, PROP)[PROP]` in template.expression`BASE(REF, PROP)[PROP]`({ ... }),
+		//except in parentheses, i.e., (fn1 || fn2)(args)
+		if(this.methodName == null) {
+			this.methodName = parenthesized ? "" : TypeScriptVisitor.text(fileContent, callee);
 		}
 		this.arguments = new ArrayList<String>();
 		this.numberOfArguments = invocation.getArgs().size();
@@ -1491,6 +1552,13 @@ public class OperationInvocation extends AbstractCall {
 				addTypeArgument(type);
 			}
 		}
+	}
+
+	//undefined, null or void 0, i.e., the first branch of Foo == null ? void 0 : Foo.m in transpiled optional chaining
+	private static boolean nullish(ISwc4jAstExpr expr) {
+		return expr instanceof Swc4jAstUnaryExpr unary && unary.getOp() == Swc4jAstUnaryOp.Void
+				|| expr instanceof Swc4jAstIdent ident && ident.getSym().equals("undefined")
+				|| expr instanceof Swc4jAstNull;
 	}
 
 	public OperationInvocation(String sourceFolder, String filePath, IASTFunctionCallExpression invocation, VariableDeclarationContainer container, String fileContent) {

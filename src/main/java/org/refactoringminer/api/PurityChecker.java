@@ -2996,7 +2996,7 @@ Mapping state for Move Method refactoring purity:
         Set<Replacement> replacementsToRemove = new HashSet<>();
 
         for (Replacement replacement : replacementsToCheck) {
-            if (replacement.getBefore().replaceAll("\"", "").replaceAll("'", "").equals(replacement.getAfter().replaceAll("\"", "").replaceAll("'", ""))) {
+            if (replacement.getBefore().replace("\"", "").replace("'", "").equals(replacement.getAfter().replace("\"", "").replace("'", ""))) {
                 replacementsToRemove.add(replacement);
             }
         }
@@ -3065,11 +3065,11 @@ Mapping state for Move Method refactoring purity:
                 }
 
             } else if (refactoring.getRefactoringType().equals(RefactoringType.MOVE_AND_INLINE_OPERATION)) {
-                String classBeforeString = ((UMLOperation) ((InlineOperationRefactoring) (refactoring)).getTargetOperationBeforeInline()).getNonQualifiedClassName();
+                String classBeforeString = ((InlineOperationRefactoring) (refactoring)).getTargetOperationBeforeInline().getNonQualifiedClassName();
                 String classAfterString = ((InlineOperationRefactoring) (refactoring)).getInlinedOperation().getNonQualifiedClassName();
                 classBefore.add(classBeforeString);
                 classAfter.add(classAfterString);
-                originalOperation = ((UMLOperation) ((InlineOperationRefactoring) (refactoring)).getTargetOperationBeforeInline());
+                originalOperation = ((InlineOperationRefactoring) (refactoring)).getTargetOperationBeforeInline();
                 refactoredOperation = ((InlineOperationRefactoring) (refactoring)).getInlinedOperation();
 
                 UMLAbstractClass classInChildModel = modelDiff.findClassInChildModel(classAfterString);
@@ -3100,11 +3100,11 @@ Mapping state for Move Method refactoring purity:
                 refactoredOperation = ((PullUpOperationRefactoring) (refactoring)).getMovedOperation();
 
             } else if (refactoring.getRefactoringType().equals(RefactoringType.EXTRACT_AND_MOVE_OPERATION)) {
-                String classBeforeString = ((UMLOperation) ((ExtractOperationRefactoring) (refactoring)).getSourceOperationBeforeExtraction()).getNonQualifiedClassName();
+                String classBeforeString = ((ExtractOperationRefactoring) (refactoring)).getSourceOperationBeforeExtraction().getNonQualifiedClassName();
                 String classAfterString = ((ExtractOperationRefactoring) (refactoring)).getExtractedOperation().getNonQualifiedClassName();
                 classBefore.add(classBeforeString);
                 classAfter.add(classAfterString);
-                originalOperation = ((UMLOperation) ((ExtractOperationRefactoring) (refactoring)).getSourceOperationBeforeExtraction());
+                originalOperation = ((ExtractOperationRefactoring) (refactoring)).getSourceOperationBeforeExtraction();
                 refactoredOperation = ((ExtractOperationRefactoring) (refactoring)).getExtractedOperation();
 
                 UMLAbstractClass classInChildModel = modelDiff.findClassInChildModel(classAfterString);
@@ -3267,9 +3267,9 @@ Mapping state for Move Method refactoring purity:
         if (refactoring instanceof MoveOperationRefactoring) {
             originalOperation = ((MoveOperationRefactoring) refactoring).getOriginalOperation();
         } else if (refactoring instanceof ExtractOperationRefactoring) {
-            originalOperation = (UMLOperation) (((ExtractOperationRefactoring) refactoring).getSourceOperationBeforeExtraction());
+            originalOperation = ((ExtractOperationRefactoring) refactoring).getSourceOperationBeforeExtraction();
         } else if (refactoring instanceof InlineOperationRefactoring) {
-            originalOperation = (UMLOperation) (((InlineOperationRefactoring) refactoring).getTargetOperationBeforeInline());
+            originalOperation = ((InlineOperationRefactoring) refactoring).getTargetOperationBeforeInline();
         }
 
 
@@ -4683,7 +4683,10 @@ Mapping state for Move Method refactoring purity:
     }
 
     private static boolean checkForTheSameDeclarationInTheTargetMethod(InlineOperationRefactoring refactoring, VariableDeclaration variableDeclaration) {
-        for (VariableDeclaration variableDeclaration1: refactoring.getTargetOperationAfterInline().getBody().getAllVariableDeclarations()) {
+        VariableDeclarationContainer targetOperation = refactoring.getTargetOperationAfterInline();
+        //the top-level code of a module has no body, i.e., the callback of it(...) in plugin.spec.tsx (compass 00209272)
+        List<VariableDeclaration> targetDeclarations = targetOperation.getBody() != null ? targetOperation.getBody().getAllVariableDeclarations() : targetOperation.getAllVariableDeclarations();
+        for (VariableDeclaration variableDeclaration1: targetDeclarations) {
             if (variableDeclaration.equalVariableDeclarationKind(variableDeclaration1) && variableDeclaration.equalQualifiedType(variableDeclaration1) &&
             		((variableDeclaration.getInitializer() != null && variableDeclaration1.getInitializer() != null && variableDeclaration.getInitializer().equalFragment(variableDeclaration1.getInitializer(), variableDeclaration.getInitializer().getString())) || variableDeclaration1.getInitializer() == null )) {
                 return true;
@@ -4843,7 +4846,7 @@ Mapping state for Move Method refactoring purity:
     private static void omitEqualStringLiteralsReplacement(HashSet<Replacement> replacementsToCheck) {
         Set<Replacement> replacementsToRemove = new HashSet<>();
         for (Replacement replacement : replacementsToCheck) {
-            if (replacement.getBefore().replaceAll("\"", "").trim().toLowerCase().equals(replacement.getAfter().replaceAll("\"", "").trim().toLowerCase())) {
+            if (replacement.getBefore().replace("\"", "").trim().toLowerCase().equals(replacement.getAfter().replace("\"", "").trim().toLowerCase())) {
                 replacementsToRemove.add(replacement);
             }
         }

@@ -18,6 +18,7 @@ import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstAutoAccessor;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstClass;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstClassMethod;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstClassProp;
+import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstStaticBlock;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstComputedPropName;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstConstructor;
 import com.caoccao.javet.swc4j.ast.clazz.Swc4jAstFunction;
@@ -129,9 +130,9 @@ import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsPropertySignature;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsSetterSignature;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeAnn;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeLit;
+import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeRef;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeParamDecl;
-import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeParamInstantiation;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsUnionType;
 
 import gr.uom.java.xmi.CommentProvider;
@@ -146,10 +147,12 @@ import gr.uom.java.xmi.UMLClass;
 import gr.uom.java.xmi.UMLComment;
 import gr.uom.java.xmi.UMLEnumConstant;
 import gr.uom.java.xmi.UMLImport;
+import gr.uom.java.xmi.UMLInitializer;
 import gr.uom.java.xmi.UMLNamedExport;
 import gr.uom.java.xmi.UMLOperation;
 import gr.uom.java.xmi.UMLParameter;
 import gr.uom.java.xmi.UMLType;
+import gr.uom.java.xmi.UMLTypeAlias;
 import gr.uom.java.xmi.UMLTypeParameter;
 import gr.uom.java.xmi.VariableDeclarationContainer;
 import gr.uom.java.xmi.Visibility;
@@ -157,12 +160,15 @@ import gr.uom.java.xmi.LocationInfo.CodeElementType;
 
 public class TypeScriptOperationBody extends OperationBody {
 	private static final List<String> jsExtension = List.of("extend", "inherits", "register");
+	//the classes and type aliases of the module, which the statements of its functions refer to, i.e., Foo in Foo.foo or the type of action: IsColumnstoreAction
+	private List<UMLClass> moduleClasses;
 
 	public TypeScriptOperationBody(Swc4jAstModule module, String sourceFolder, String filePath, List<? extends ISwc4jAstModuleItem> statements, VariableDeclarationContainer container, String fileContent) {
 		this.compositeStatement = new CompositeStatementObject(sourceFolder, filePath, module, 0, CodeElementType.BLOCK, fileContent);
 		this.compositeStatement.setOwner(container);
 		this.comments = commentList(container);
 		this.container = container;
+		this.moduleClasses = container instanceof ModuleContainer moduleContainer ? moduleContainer.getNestedClasses() : Collections.emptyList();
 		this.bodyHashCode = statements.stream()
 				.map(statement -> fileContent.substring(statement.getSpan().getStart(), statement.getSpan().getEnd()))
 				.collect(Collectors.joining()).hashCode();
@@ -173,12 +179,13 @@ public class TypeScriptOperationBody extends OperationBody {
 		this.activeVariableDeclarations = null;
 	}
 
-	public TypeScriptOperationBody(String sourceFolder, String filePath, Swc4jAstBlockStmt block, VariableDeclarationContainer container, Map<String,Set<VariableDeclaration>> activeVariableDeclarations, String fileContent) {
+	public TypeScriptOperationBody(String sourceFolder, String filePath, Swc4jAstBlockStmt block, VariableDeclarationContainer container, Map<String,Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, List<UMLClass> typeDeclarations) {
 		this.compositeStatement = new CompositeStatementObject(sourceFolder, filePath, block, 0, CodeElementType.BLOCK, fileContent);
 		this.compositeStatement.setOwner(container);
 		this.comments = commentList(container);
 		this.container = container;
 		this.bodyHashCode = fileContent.substring(block.getSpan().getStart(), block.getSpan().getEnd()).hashCode();
+		this.moduleClasses = typeDeclarations;
 		this.activeVariableDeclarations = new HashMap<>(activeVariableDeclarations);
 		addAllInActiveVariableDeclarations(container != null ? container.getParameterDeclarationList() : Collections.emptyList());
 		for(ISwc4jAstStmt statement : block.getStmts()) {
@@ -203,7 +210,7 @@ public class TypeScriptOperationBody extends OperationBody {
 				}
 			}
 		}
-		List<UMLClass> typeDeclarations = container instanceof ModuleContainer moduleContainer ? moduleContainer.getNestedClasses() : Collections.emptyList();
+		List<UMLClass> typeDeclarations = moduleClasses;
 		if(statement instanceof Swc4jAstBlockStmt block) {
 			List<ISwc4jAstStmt> blockStatements = block.getStmts();
 			CompositeStatementObject child = new CompositeStatementObject(sourceFolder, filePath, block, parent.getDepth()+1, CodeElementType.BLOCK, fileContent);
@@ -214,22 +221,22 @@ public class TypeScriptOperationBody extends OperationBody {
 			}
 		}
 		else if(statement instanceof Swc4jAstBreakStmt breakStatement) {
-			StatementObject child = new StatementObject(sourceFolder, filePath, breakStatement, parent.getDepth()+1, CodeElementType.BREAK_STATEMENT, container, activeVariableDeclarations, fileContent);
+			StatementObject child = new StatementObject(sourceFolder, filePath, breakStatement, parent.getDepth()+1, CodeElementType.BREAK_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 			parent.addStatement(child);
 			addStatementInVariableScopes(child);
 		}
 		else if(statement instanceof Swc4jAstContinueStmt continueStatement) {
-			StatementObject child = new StatementObject(sourceFolder, filePath, continueStatement, parent.getDepth()+1, CodeElementType.CONTINUE_STATEMENT, container, activeVariableDeclarations, fileContent);
+			StatementObject child = new StatementObject(sourceFolder, filePath, continueStatement, parent.getDepth()+1, CodeElementType.CONTINUE_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 			parent.addStatement(child);
 			addStatementInVariableScopes(child);
 		}
 		else if(statement instanceof Swc4jAstEmptyStmt emptyStatement) {
-			StatementObject child = new StatementObject(sourceFolder, filePath, emptyStatement, parent.getDepth()+1, CodeElementType.EMPTY_STATEMENT, container, activeVariableDeclarations, fileContent);
+			StatementObject child = new StatementObject(sourceFolder, filePath, emptyStatement, parent.getDepth()+1, CodeElementType.EMPTY_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 			parent.addStatement(child);
 			addStatementInVariableScopes(child);
 		}
 		else if(statement instanceof Swc4jAstReturnStmt returnStatement) {
-			StatementObject child = new StatementObject(sourceFolder, filePath, returnStatement, parent.getDepth()+1, CodeElementType.RETURN_STATEMENT, container, activeVariableDeclarations, fileContent);
+			StatementObject child = new StatementObject(sourceFolder, filePath, returnStatement, parent.getDepth()+1, CodeElementType.RETURN_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 			parent.addStatement(child);
 			addStatementInVariableScopes(child);
 		}
@@ -243,7 +250,7 @@ public class TypeScriptOperationBody extends OperationBody {
 				UMLOperation nested = new UMLOperation(name, location, className);
 				nested.setVisibility(Visibility.PUBLIC);
 				Swc4jAstFunction function = functionExpr.getFunction();
-				TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, nested, comments);
+				TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, nested, comments, typeDeclarations);
 				if(container instanceof UMLOperation) {
 					((UMLOperation)container).addNestedOperation(nested);
 				}
@@ -264,7 +271,7 @@ public class TypeScriptOperationBody extends OperationBody {
 				UMLOperation nested = new UMLOperation(name, location, className);
 				nested.setVisibility(Visibility.PUBLIC);
 				Swc4jAstFunction function = functionExpr.getFunction();
-				TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, nested, comments);
+				TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, nested, comments, typeDeclarations);
 				if(container instanceof UMLOperation) {
 					((UMLOperation)container).addNestedOperation(nested);
 				}
@@ -299,7 +306,7 @@ public class TypeScriptOperationBody extends OperationBody {
 			else if(expressionStatement.getExpr() instanceof Swc4jAstAssignExpr assignment && assignment.getRight() instanceof Swc4jAstObjectLit objectLiteral && objectLiteral.getProps().size() > 0) {
 				UMLAnonymousClass anonymous = createAnonymousClass(objectLiteral, sourceFolder, filePath, container, activeVariableDeclarations, fileContent, typeDeclarations);
 				if(anonymous.getOperations().isEmpty()) {
-					StatementObject child = new StatementObject(sourceFolder, filePath, expressionStatement, parent.getDepth()+1, CodeElementType.EXPRESSION_STATEMENT, container, activeVariableDeclarations, fileContent);
+					StatementObject child = new StatementObject(sourceFolder, filePath, expressionStatement, parent.getDepth()+1, CodeElementType.EXPRESSION_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 					parent.addStatement(child);
 					addStatementInVariableScopes(child);
 				}
@@ -310,24 +317,24 @@ public class TypeScriptOperationBody extends OperationBody {
 				//object._set('name', {...}) is processed like object.name = {...}
 				UMLAnonymousClass anonymous = createAnonymousClass(objectLiteral, sourceFolder, filePath, container, activeVariableDeclarations, fileContent, typeDeclarations);
 				if(anonymous.getOperations().isEmpty()) {
-					StatementObject child = new StatementObject(sourceFolder, filePath, expressionStatement, parent.getDepth()+1, CodeElementType.EXPRESSION_STATEMENT, container, activeVariableDeclarations, fileContent);
+					StatementObject child = new StatementObject(sourceFolder, filePath, expressionStatement, parent.getDepth()+1, CodeElementType.EXPRESSION_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 					parent.addStatement(child);
 					addStatementInVariableScopes(child);
 				}
 			}
 			else {
-				StatementObject child = new StatementObject(sourceFolder, filePath, expressionStatement, parent.getDepth()+1, CodeElementType.EXPRESSION_STATEMENT, container, activeVariableDeclarations, fileContent);
+				StatementObject child = new StatementObject(sourceFolder, filePath, expressionStatement, parent.getDepth()+1, CodeElementType.EXPRESSION_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 				parent.addStatement(child);
 				addStatementInVariableScopes(child);
 			}
 		}
 		else if(statement instanceof Swc4jAstDebuggerStmt debuggerStatement) {
-			StatementObject child = new StatementObject(sourceFolder, filePath, debuggerStatement, parent.getDepth()+1, CodeElementType.DEBUGGER_STATEMENT, container, activeVariableDeclarations, fileContent);
+			StatementObject child = new StatementObject(sourceFolder, filePath, debuggerStatement, parent.getDepth()+1, CodeElementType.DEBUGGER_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 			parent.addStatement(child);
 			addStatementInVariableScopes(child);
 		}
 		else if(statement instanceof Swc4jAstThrowStmt throwStatement) {
-			StatementObject child = new StatementObject(sourceFolder, filePath, throwStatement, parent.getDepth()+1, CodeElementType.THROW_STATEMENT, container, activeVariableDeclarations, fileContent);
+			StatementObject child = new StatementObject(sourceFolder, filePath, throwStatement, parent.getDepth()+1, CodeElementType.THROW_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 			parent.addStatement(child);
 			addStatementInVariableScopes(child);
 		}
@@ -480,6 +487,11 @@ public class TypeScriptOperationBody extends OperationBody {
 				child.setFinallyClause(finallyBlockStatementObject);
 				parent.addStatement(finallyBlockStatementObject);
 				finallyBlockStatementObject.setTryContainer(child);
+				//the statements of the finally block, like in Java, i.e., decoratorFinishedRef.v = true; in finally { decoratorFinishedRef.v = true; }
+				addStatementInVariableScopes(finallyBlockStatementObject);
+				for(ISwc4jAstStmt blockStatement : finallyClause.get().getStmts()) {
+					processStatement(sourceFolder, filePath, finallyBlockStatementObject, blockStatement, fileContent);
+				}
 			}
 		}
 		else if(statement instanceof Swc4jAstWhileStmt whileStatement) {
@@ -568,7 +580,7 @@ public class TypeScriptOperationBody extends OperationBody {
 						}
 						Swc4jAstFunction function = functionExpr.getFunction();
 						//a function declared in a statement of an operation does not take the comment in the line before the statement, like in Java
-						TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments, container instanceof ModuleContainer);
+						TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments, container instanceof ModuleContainer, typeDeclarations);
 						if(container instanceof UMLOperation) {
 							((UMLOperation)container).addNestedOperation(operation);
 						}
@@ -586,8 +598,9 @@ public class TypeScriptOperationBody extends OperationBody {
 							((ModuleContainer)container).addNestedOperation(operation);
 						}
 					}
-					else if(declarator.getInit().get() instanceof Swc4jAstObjectLit objectLiteral && objectLiteral.getProps().size() > 0) {
-						//List<Swc4jAstBindingIdent> identifiers = VariableDeclaration.extractVariables(declarator.getName());
+					//an object literal assigned to a pattern without names, i.e., var [] = { [Symbol.iterator]: () => {} }, is not a named class, but an anonymous class of the statement
+					else if(declarator.getInit().get() instanceof Swc4jAstObjectLit objectLiteral && objectLiteral.getProps().size() > 0 &&
+							!VariableDeclaration.extractVariables(declarator.getName()).isEmpty()) {
 						//the class is the object literal, as in the AST; the declaration is a statement of the container
 						LocationInfo location = new LocationInfo(sourceFolder, filePath, objectLiteral, CodeElementType.TYPE_DECLARATION, fileContent);
 						List<UMLImport> imports = new ArrayList<>();
@@ -596,12 +609,15 @@ public class TypeScriptOperationBody extends OperationBody {
 						umlClass.setObject(true);
 						umlClass.setVisibility(Visibility.PUBLIC);
 						processObjectLiteral(sourceFolder, filePath, container, activeVariableDeclarations, fileContent, typeDeclarations, comments, objectLiteral, umlClass);
-						if(PathFileUtils.isJavaScriptFile(umlClass.getSourceFile()) && umlClass.getOperations().size() > 0) {
+						//the object literals declared in the callbacks of the module statements are not classes (see addToContainer), so they remain statements,
+						//and the declarations with more declarators remain statements, i.e., var _Symbol$iterator = {...}, _Symbol$iterator2 = slicedToArray(_Symbol$iterator, 0);
+						if(PathFileUtils.isJavaScriptFile(umlClass.getSourceFile()) && umlClass.getOperations().size() > 0 && !declaredInModuleCallback(container) &&
+								variableDecl.getDecls().size() == 1) {
 							addToContainer(container, umlClass);
 						}
 						else {
 							addToContainer(container, umlClass);
-							StatementObject child = new StatementObject(sourceFolder, filePath, variableDecl, parent.getDepth()+1, CodeElementType.VARIABLE_DECLARATION_STATEMENT, container, activeVariableDeclarations, fileContent);
+							StatementObject child = new StatementObject(sourceFolder, filePath, variableDecl, parent.getDepth()+1, CodeElementType.VARIABLE_DECLARATION_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 							parent.addStatement(child);
 							addStatementInVariableScopes(child);
 							addAllInActiveVariableDeclarations(child.getVariableDeclarations());
@@ -609,7 +625,8 @@ public class TypeScriptOperationBody extends OperationBody {
 						}
 						return;
 					}
-					else if(declarator.getInit().get() instanceof Swc4jAstAssignExpr assignExpr && assignExpr.getRight() instanceof Swc4jAstObjectLit objectLiteral && objectLiteral.getProps().size() > 0) {
+					else if(declarator.getInit().get() instanceof Swc4jAstAssignExpr assignExpr && assignExpr.getRight() instanceof Swc4jAstObjectLit objectLiteral && objectLiteral.getProps().size() > 0 &&
+							!VariableDeclaration.extractVariables(declarator.getName()).isEmpty()) {
 						LocationInfo location = new LocationInfo(sourceFolder, filePath, objectLiteral, CodeElementType.TYPE_DECLARATION, fileContent);
 						List<UMLImport> imports = new ArrayList<>();
 						String codePath = getAnonymousCodePath(objectLiteral, fileContent);
@@ -618,7 +635,7 @@ public class TypeScriptOperationBody extends OperationBody {
 						umlClass.setVisibility(Visibility.PUBLIC);
 						processObjectLiteral(sourceFolder, filePath, container, activeVariableDeclarations, fileContent, typeDeclarations, comments, objectLiteral, umlClass);
 						addToContainer(container, umlClass);
-						StatementObject child = new StatementObject(sourceFolder, filePath, variableDecl, parent.getDepth()+1, CodeElementType.VARIABLE_DECLARATION_STATEMENT, container, activeVariableDeclarations, fileContent);
+						StatementObject child = new StatementObject(sourceFolder, filePath, variableDecl, parent.getDepth()+1, CodeElementType.VARIABLE_DECLARATION_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 						parent.addStatement(child);
 						addStatementInVariableScopes(child);
 						addAllInActiveVariableDeclarations(child.getVariableDeclarations());
@@ -683,7 +700,7 @@ public class TypeScriptOperationBody extends OperationBody {
 					}
 				}
 			}
-			StatementObject child = new StatementObject(sourceFolder, filePath, variableDecl, parent.getDepth()+1, CodeElementType.VARIABLE_DECLARATION_STATEMENT, container, activeVariableDeclarations, fileContent);
+			StatementObject child = new StatementObject(sourceFolder, filePath, variableDecl, parent.getDepth()+1, CodeElementType.VARIABLE_DECLARATION_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 			parent.addStatement(child);
 			addStatementInVariableScopes(child);
 			addAllInActiveVariableDeclarations(child.getVariableDeclarations());
@@ -691,7 +708,7 @@ public class TypeScriptOperationBody extends OperationBody {
 		}
 		//using x = ...; and await using x = ...; dispose the value at the end of the scope
 		else if(statement instanceof Swc4jAstUsingDecl usingDecl) {
-			StatementObject child = new StatementObject(sourceFolder, filePath, usingDecl, parent.getDepth()+1, CodeElementType.VARIABLE_DECLARATION_STATEMENT, container, activeVariableDeclarations, fileContent);
+			StatementObject child = new StatementObject(sourceFolder, filePath, usingDecl, parent.getDepth()+1, CodeElementType.VARIABLE_DECLARATION_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 			parent.addStatement(child);
 			addStatementInVariableScopes(child);
 			addAllInActiveVariableDeclarations(child.getVariableDeclarations());
@@ -699,7 +716,7 @@ public class TypeScriptOperationBody extends OperationBody {
 		}
 		else if(statement instanceof Swc4jAstFnDecl functionDecl) {
 			String className = container.getClassName();
-			UMLOperation nested = TypeScriptFileProcessor.processFunctionDeclaration(sourceFolder, filePath, functionDecl, activeVariableDeclarations, fileContent, className, comments);
+			UMLOperation nested = TypeScriptFileProcessor.processFunctionDeclaration(sourceFolder, filePath, functionDecl, activeVariableDeclarations, fileContent, className, comments, typeDeclarations);
 			if(functionDecl.getParent() instanceof Swc4jAstExportDecl || container.getName().contains("exports")) {
 				nested.setVisibility(Visibility.PUBLIC);
 			}
@@ -921,7 +938,7 @@ public class TypeScriptOperationBody extends OperationBody {
 				UMLOperation nested = new UMLOperation(name, location, className);
 				nested.setVisibility(Visibility.PUBLIC);
 				Swc4jAstFunction function = functionExpr.getFunction();
-				TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, nested, comments);
+				TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, nested, comments, typeDeclarations);
 				if(container instanceof UMLOperation) {
 					((UMLOperation)container).addNestedOperation(nested);
 				}
@@ -962,9 +979,34 @@ public class TypeScriptOperationBody extends OperationBody {
 			}
 		}
 		else if(statement instanceof Swc4jAstExportDefaultExpr exportDefaultExpr) {
-			StatementObject child = new StatementObject(sourceFolder, filePath, exportDefaultExpr, parent.getDepth()+1, CodeElementType.EXPORT_STATEMENT, container, activeVariableDeclarations, fileContent);
+			StatementObject child = new StatementObject(sourceFolder, filePath, exportDefaultExpr, parent.getDepth()+1, CodeElementType.EXPORT_STATEMENT, container, activeVariableDeclarations, fileContent, typeDeclarations);
 			parent.addStatement(child);
 			addStatementInVariableScopes(child);
+		}
+		else if(statement instanceof Swc4jAstTsTypeAliasDecl typeAliasDecl && !declaresMembers(typeAliasDecl.getTypeAnn())) {
+			//a type alias without an object type is a type alias, like in the other languages, i.e., type Kind = 'a' | 'b', type Handler = (e: Event) => void,
+			//while a type alias of an object type is a class, as it is interchangeable with an interface, i.e., type P = { a: A } and interface P { a: A };
+			//a type alias declared in a function or a callback belongs to it, like a class declared there
+			String typeName = typeAliasDecl.getId().getSym();
+			LocationInfo location = new LocationInfo(sourceFolder, filePath, typeAliasDecl, CodeElementType.TYPE_DECLARATION, fileContent);
+			UMLType type = UMLType.extractTypeObject(sourceFolder, filePath, fileContent, typeAliasDecl.getTypeAnn(), 0);
+			UMLTypeAlias typeAlias = new UMLTypeAlias(typeName, type, location);
+			processComments(comments, typeAlias);
+			typeAlias.setVisibility(typeAliasDecl.getParent() instanceof Swc4jAstExportDecl ? Visibility.PUBLIC : Visibility.PRIVATE);
+			Optional<Swc4jAstTsTypeParamDecl> typeParams = typeAliasDecl.getTypeParams();
+			if(typeParams.isPresent()) {
+				for(Swc4jAstTsTypeParam param : typeParams.get().getParams()) {
+					LocationInfo locationInfo = new LocationInfo(sourceFolder, filePath, param, CodeElementType.TYPE_PARAMETER, fileContent);
+					typeAlias.addTypeParameter(new UMLTypeParameter(param.getName().getSym(), locationInfo));
+				}
+			}
+			if(container instanceof ModuleContainer module) {
+				module.addTypeAlias(typeAlias);
+			}
+			else {
+				typeAlias.setPackageName(container.getClassName());
+				addToContainer(container, typeAlias);
+			}
 		}
 		else if(statement instanceof Swc4jAstTsTypeAliasDecl typeAliasDecl) {
 			String typeName = typeAliasDecl.getId().getSym();
@@ -985,7 +1027,8 @@ public class TypeScriptOperationBody extends OperationBody {
 			}
 			else if(typeAnnotation instanceof Swc4jAstTsIntersectionType intersectionType) {
 				for(ISwc4jAstTsType type : intersectionType.getTypes()) {
-					if(type instanceof Swc4jAstTsTypeLit typeLiteral) {
+					Swc4jAstTsTypeLit typeLiteral = memberTypeLiteral(type);
+					if(typeLiteral != null) {
 						processTypeLiteral(sourceFolder, filePath, fileContent, umlClass, typeLiteral);
 					}
 				}
@@ -993,9 +1036,17 @@ public class TypeScriptOperationBody extends OperationBody {
 				umlClass.setFunctionType(type);
 			}
 			else if(typeAnnotation instanceof Swc4jAstTsUnionType unionType) {
+				int unionMember = 0;
 				for(ISwc4jAstTsType type : unionType.getTypes()) {
-					if(type instanceof Swc4jAstTsTypeLit typeLiteral) {
+					Swc4jAstTsTypeLit typeLiteral = memberTypeLiteral(type);
+					if(typeLiteral != null) {
+						int attributes = umlClass.getAttributes().size();
 						processTypeLiteral(sourceFolder, filePath, fileContent, umlClass, typeLiteral);
+						//the attributes of each member of the union keep their member, since several members declare attributes with the same name
+						for(int i=attributes; i<umlClass.getAttributes().size(); i++) {
+							umlClass.getAttributes().get(i).setUnionMember(unionMember);
+						}
+						unionMember++;
 					}
 				}
 				UMLType type = UMLType.extractTypeObject(sourceFolder, filePath, fileContent, typeAnnotation, 0);
@@ -1120,7 +1171,7 @@ public class TypeScriptOperationBody extends OperationBody {
 		}
 		ISwc4jAstBlockStmtOrExpr body = arrowExpr.getBody();
 		if(body instanceof Swc4jAstBlockStmt blockStmt) {
-			OperationBody operationBody = new TypeScriptOperationBody(sourceFolder, filePath, blockStmt, operation, activeVariableDeclarations, fileContent);
+			OperationBody operationBody = new TypeScriptOperationBody(sourceFolder, filePath, blockStmt, operation, activeVariableDeclarations, fileContent, typeDeclarations);
 			operation.setBody(operationBody);
 		}
 		else if(body instanceof ISwc4jAstExpr expr) {
@@ -1171,10 +1222,10 @@ public class TypeScriptOperationBody extends OperationBody {
 					umlClass.addAttribute(attribute);
 				}
 				else if(astProp instanceof Swc4jAstGetterProp getterProp) {
-					
+
 				}
 				else if(astProp instanceof Swc4jAstSetterProp setterProp) {
-					
+
 				}
 				else if(astProp instanceof Swc4jAstMethodProp methodProp) {
 					ISwc4jAstPropName key = methodProp.getKey();
@@ -1186,7 +1237,7 @@ public class TypeScriptOperationBody extends OperationBody {
 					}
 					nested.setVisibility(Visibility.PUBLIC);
 					Swc4jAstFunction function = methodProp.getFunction();
-					TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, nested, comments);
+					TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, nested, comments, typeDeclarations);
 					umlClass.addOperation(nested);
 				}
 				else if(astProp instanceof Swc4jAstKeyValueProp keyValueProp) {
@@ -1215,7 +1266,7 @@ public class TypeScriptOperationBody extends OperationBody {
 							operation.setAnonymousClassContainer(anonymous);
 						}
 						Swc4jAstFunction function = functionExpr.getFunction();
-						TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments);
+						TypeScriptFileProcessor.processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments, typeDeclarations);
 						umlClass.addOperation(operation);
 					}
 					else if (key instanceof Swc4jAstIdentName identName) {
@@ -1312,6 +1363,9 @@ public class TypeScriptOperationBody extends OperationBody {
 			UMLAttribute attribute = new UMLAttribute(vd.getVariableName(), vd.getType(), vd.getLocationInfo(), container.getName());
 			attribute.setVariableDeclaration(vd);
 			attribute.setVisibility(Visibility.PRIVATE);
+			//like the classes, type aliases and functions of the module, the attribute takes its leading comment from the module,
+			//i.e., /** The `detail.code` of each error ... */ export const ERROR_CODES = { ... }
+			processComments(container.getComments(), attribute);
 			for(UMLAnonymousClass anonymousClass : container.getAnonymousClassList()) {
 				if(attribute.getLocationInfo().subsumes(anonymousClass.getLocationInfo())) {
 					attribute.addAnonymousClass(anonymousClass);
@@ -1320,6 +1374,24 @@ public class TypeScriptOperationBody extends OperationBody {
 			}
 			((ModuleContainer)container).addNestedAttribute(attribute);
 		}
+	}
+
+	private static boolean declaredInModuleCallback(VariableDeclarationContainer container) {
+		return container instanceof LambdaExpressionObject lambda && !(lambda.getOwner() instanceof UMLOperation);
+	}
+
+	//the aliased type declares members: an object type, or an intersection or union with an object type member
+	private static boolean declaresMembers(ISwc4jAstTsType typeAnnotation) {
+		if(typeAnnotation instanceof Swc4jAstTsTypeLit) {
+			return true;
+		}
+		if(typeAnnotation instanceof Swc4jAstTsIntersectionType intersectionType) {
+			return intersectionType.getTypes().stream().anyMatch(type -> memberTypeLiteral(type) != null);
+		}
+		if(typeAnnotation instanceof Swc4jAstTsUnionType unionType) {
+			return unionType.getTypes().stream().anyMatch(type -> memberTypeLiteral(type) != null);
+		}
+		return false;
 	}
 
 	private static void addToContainer(VariableDeclarationContainer container, UMLClass umlClass) {
@@ -1345,6 +1417,54 @@ public class TypeScriptOperationBody extends OperationBody {
 		else if(container instanceof ModuleContainer) {
 			((ModuleContainer)container).addNestedClass(umlClass);
 		}
+	}
+
+	//like the classes, the type aliases declared in a function belong to it, and the ones declared in the callbacks of the module statements to the module or to the callbacks
+	private static void addToContainer(VariableDeclarationContainer container, UMLTypeAlias typeAlias) {
+		if(container instanceof UMLOperation operation) {
+			operation.addTypeAlias(typeAlias);
+		}
+		else if(container instanceof LambdaExpressionObject lambda) {
+			if(lambda.getOwner() != null && lambda.getOwner() instanceof UMLOperation operation) {
+				operation.addTypeAlias(typeAlias);
+			}
+			else {
+				VariableDeclarationContainer owner = lambda.getOwner();
+				while(owner instanceof LambdaExpressionObject ownerLambda) {
+					owner = ownerLambda.getOwner();
+				}
+				if(owner instanceof ModuleContainer module) {
+					module.addTypeAliasDeclaredInCallback(typeAlias, lambda);
+				}
+			}
+		}
+	}
+
+	//a class expression is an anonymous class of the statement, like an object literal, i.e., return class { static {...} }, _decorated_class;
+	public static UMLAnonymousClass createAnonymousClass(Swc4jAstClassExpr node, String sourceFolder, String filePath, VariableDeclarationContainer container, Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, List<UMLClass> typeDeclarations) {
+		LocationInfo location = new LocationInfo(sourceFolder, filePath, node, CodeElementType.ANONYMOUS_CLASS_DECLARATION, fileContent);
+		for(UMLAnonymousClass anonymous : container.getAnonymousClassList()) {
+			if(anonymous.getLocationInfo().equals(location)) {
+				return anonymous;
+			}
+		}
+		String codePath = node.getIdent().isPresent() ? node.getIdent().get().getSym() : getAnonymousCodePath(node, fileContent);
+		UMLAnonymousClass anonymousClass = new UMLAnonymousClass(container.getClassName(), codePath, codePath, location, new ArrayList<>());
+		processClassMembers(sourceFolder, filePath, fileContent, anonymousClass, node.getClazz().getBody(), typeDeclarations, commentList(container), container, activeVariableDeclarations);
+		//registered like the anonymous classes of the object literals
+		if(container instanceof LambdaExpressionObject lambda) {
+			VariableDeclarationContainer owner = lambda.getOwner();
+			owner.getAnonymousClassList().add(anonymousClass);
+			while(owner instanceof LambdaExpressionObject parentLambda && parentLambda.getOwner() != null) {
+				parentLambda.getOwner().getAnonymousClassList().add(anonymousClass);
+				owner = parentLambda.getOwner();
+			}
+		}
+		else {
+			container.getAnonymousClassList().add(anonymousClass);
+		}
+		anonymousClass.addParentContainer(container);
+		return anonymousClass;
 	}
 
 	public static UMLAnonymousClass createAnonymousClass(Swc4jAstObjectLit node, String sourceFolder, String filePath, VariableDeclarationContainer container, Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, List<UMLClass> typeDeclarations) {
@@ -1380,7 +1500,7 @@ public class TypeScriptOperationBody extends OperationBody {
 		return anonymousClass;
 	}
 
-	private static String getAnonymousCodePath(Swc4jAstObjectLit node, String fileContent) {
+	private static String getAnonymousCodePath(ISwc4jAst node, String fileContent) {
 		String name = "";
 		ISwc4jAst parent = node.getParent();
 		while(parent != null) {
@@ -1404,12 +1524,14 @@ public class TypeScriptOperationBody extends OperationBody {
 			}
 			else if(parent instanceof Swc4jAstVarDeclarator declarator) {
 				List<Swc4jAstBindingIdent> identifiers = VariableDeclaration.extractVariables(declarator.getName());
-				String fieldName = identifiers.get(0).getId().getSym();
-				if(name.isEmpty()) {
-					name = fieldName;
-				}
-				else {
-					name = fieldName + "." + name;
+				if(!identifiers.isEmpty()) {
+					String fieldName = identifiers.get(0).getId().getSym();
+					if(name.isEmpty()) {
+						name = fieldName;
+					}
+					else {
+						name = fieldName + "." + name;
+					}
 				}
 			}
 			else if(parent instanceof Swc4jAstKeyValueProp keyValueProp) {
@@ -1543,6 +1665,23 @@ public class TypeScriptOperationBody extends OperationBody {
 		processClassMembers(sourceFolder, filePath, fileContent, umlClass, typeElements, typeDeclarations, umlClass.getComments());
 	}
 
+	//the utility types that keep the properties of their type literal as members, only optional, required or read-only
+	private static final Set<String> MEMBER_UTILITY_TYPES = Set.of("Partial", "Required", "Readonly");
+
+	//the type literal whose properties are members of the type alias, i.e., { namespace: string } and { sourceName: string; ... }
+	//in type ConfigureStoreOptions = { namespace: string } & Partial<{ sourceName: string; ... }>
+	private static Swc4jAstTsTypeLit memberTypeLiteral(ISwc4jAstTsType type) {
+		if(type instanceof Swc4jAstTsTypeLit typeLiteral) {
+			return typeLiteral;
+		}
+		if(type instanceof Swc4jAstTsTypeRef typeRef && typeRef.getTypeName() instanceof Swc4jAstIdent ident && MEMBER_UTILITY_TYPES.contains(ident.getSym()) &&
+				typeRef.getTypeParams().isPresent() && typeRef.getTypeParams().get().getParams().size() == 1 &&
+				typeRef.getTypeParams().get().getParams().get(0) instanceof Swc4jAstTsTypeLit typeLiteral) {
+			return typeLiteral;
+		}
+		return null;
+	}
+
 	private void processTypeLiteral(String sourceFolder, String filePath, String fileContent, UMLClass umlClass,
 			Swc4jAstTsTypeLit typeLiteral) {
 		List<ISwc4jAstTsTypeElement> members = typeLiteral.getMembers();
@@ -1576,16 +1715,25 @@ public class TypeScriptOperationBody extends OperationBody {
 					propertySignatures.put(attribute, signature);
 				}
 			}
+			//the signatures belong to the declaring type, like its properties, so that a signature moved to another type is a moved operation,
+			//i.e., onChange?(sort: SortValue): void of interface SortProps -> type CustomProps = { ...; onChange?(sort: SortValue): void } (start-ui-web e94236ec)
 			else if(member instanceof Swc4jAstTsMethodSignature methodSignature) {
-				String className = container.getClassName();
-				UMLOperation operation = TypeScriptFileProcessor.processFunctionSignature(sourceFolder, filePath, methodSignature, activeVariableDeclarations, fileContent, className);
+				UMLOperation operation = TypeScriptFileProcessor.processFunctionSignature(sourceFolder, filePath, methodSignature, activeVariableDeclarations, fileContent, umlClass.getName());
+				umlClass.addOperation(operation);
+			}
+			else if(member instanceof Swc4jAstTsCallSignatureDecl callSignature) {
+				UMLOperation operation = TypeScriptFileProcessor.processCallSignature(sourceFolder, filePath, callSignature, activeVariableDeclarations, fileContent, umlClass.getName());
+				umlClass.addOperation(operation);
+			}
+			else if(member instanceof Swc4jAstTsConstructSignatureDecl constructSignature) {
+				UMLOperation operation = TypeScriptFileProcessor.processConstructSignature(sourceFolder, filePath, constructSignature, activeVariableDeclarations, fileContent, umlClass.getName());
 				umlClass.addOperation(operation);
 			}
 			else if(member instanceof Swc4jAstTsSetterSignature setterSignature) {
-				
+
 			}
 			else if(member instanceof Swc4jAstTsGetterSignature getterSignature) {
-				
+
 			}
 			else if(member instanceof Swc4jAstTsIndexSignature indexSignature) {
 				List<ISwc4jAstTsFnParam> parameters = indexSignature.getParams();
@@ -1628,7 +1776,7 @@ public class TypeScriptOperationBody extends OperationBody {
 				}
 			}
 			else if(member instanceof Swc4jAstTsCallSignatureDecl callSignatureDecl) {
-				
+
 			}
 			else if(member instanceof Swc4jAstTsConstructSignatureDecl constructSignatureDecl) {
 
@@ -1686,13 +1834,20 @@ public class TypeScriptOperationBody extends OperationBody {
 
 	private void processClassMembers(String sourceFolder, String filePath, String fileContent, UMLClass umlClass,
 			List<ISwc4jAstClassMember> members, List<UMLClass> typeDeclarations, List<UMLComment> comments) {
+		processClassMembers(sourceFolder, filePath, fileContent, umlClass, members, typeDeclarations, comments, container, activeVariableDeclarations);
+	}
+
+	//the members of a class declaration or of a class expression (an anonymous class of the statement, i.e., return class { static {...} })
+	private static void processClassMembers(String sourceFolder, String filePath, String fileContent, UMLAbstractClass umlClass,
+			List<ISwc4jAstClassMember> members, List<UMLClass> typeDeclarations, List<UMLComment> comments,
+			VariableDeclarationContainer container, Map<String, Set<VariableDeclaration>> activeVariableDeclarations) {
 		for(ISwc4jAstClassMember member : members) {
 			if(member instanceof Swc4jAstClassMethod classMethod) {
-				UMLOperation nested = TypeScriptFileProcessor.processFunctionDeclaration(sourceFolder, filePath, classMethod, activeVariableDeclarations, fileContent, umlClass.getName(), comments);
+				UMLOperation nested = TypeScriptFileProcessor.processFunctionDeclaration(sourceFolder, filePath, classMethod, activeVariableDeclarations, fileContent, umlClass.getName(), comments, typeDeclarations);
 				umlClass.addOperation(nested);
 			}
 			else if(member instanceof Swc4jAstConstructor constructor) {
-				UMLOperation nested = TypeScriptFileProcessor.processConstructor(sourceFolder, filePath, constructor, activeVariableDeclarations, fileContent, umlClass.getName(), comments);
+				UMLOperation nested = TypeScriptFileProcessor.processConstructor(sourceFolder, filePath, constructor, activeVariableDeclarations, fileContent, umlClass.getName(), comments, typeDeclarations);
 				//JavaScript is a dynamically typed language, assigning a value to a property using this.propertyName inside the constructor automatically creates and initializes that property on the object instance.
 				if(nested.getBody() != null) {
 					for(VariableDeclaration vd : nested.getBody().getAllVariableDeclarations()) {
@@ -1768,6 +1923,14 @@ public class TypeScriptOperationBody extends OperationBody {
 					umlClass.addAttribute(attribute);
 				}
 			}
+			else if(member instanceof Swc4jAstStaticBlock staticBlock) {
+				//static { ... } is a static initializer of the class, like in Java
+				LocationInfo locationInfo = new LocationInfo(sourceFolder, filePath, staticBlock, CodeElementType.INITIALIZER, fileContent);
+				UMLInitializer initializer = new UMLInitializer(umlClass.getNonQualifiedName(), locationInfo, umlClass.getName());
+				initializer.setStatic(true);
+				initializer.setBody(new TypeScriptOperationBody(sourceFolder, filePath, staticBlock.getBody(), initializer, activeVariableDeclarations, fileContent, typeDeclarations));
+				umlClass.addInitializer(initializer);
+			}
 			else if(member instanceof Swc4jAstPrivateProp privateProp) {
 				VariableDeclaration vd = new VariableDeclaration(sourceFolder, filePath, privateProp, container, activeVariableDeclarations, fileContent, typeDeclarations);
 				vd.setAttribute(true);
@@ -1799,7 +1962,7 @@ public class TypeScriptOperationBody extends OperationBody {
 				umlClass.addAttribute(attribute);
 			}
 			else if(member instanceof Swc4jAstPrivateMethod privateMethod) {
-				UMLOperation nested = TypeScriptFileProcessor.processFunctionDeclaration(sourceFolder, filePath, privateMethod, activeVariableDeclarations, fileContent, umlClass.getName(), comments);
+				UMLOperation nested = TypeScriptFileProcessor.processFunctionDeclaration(sourceFolder, filePath, privateMethod, activeVariableDeclarations, fileContent, umlClass.getName(), comments, typeDeclarations);
 				umlClass.addOperation(nested);
 			}
 		}

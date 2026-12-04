@@ -23,7 +23,7 @@ import gr.uom.java.xmi.diff.RenamePattern;
 import gr.uom.java.xmi.diff.StringDistance;
 import gr.uom.java.xmi.diff.UMLAnnotationListDiff;
 
-public abstract class UMLAbstractClass implements AnnotationProvider, CommentProvider {
+public abstract class UMLAbstractClass implements UMLTypeDeclaration, CommentProvider {
 	protected LocationInfo locationInfo;
 	protected String packageName;
 	protected String name;
@@ -536,6 +536,9 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 			return false;
 		for(UMLOperation originalOperation : operations) {
 			String originalOperationName = originalOperation.getName();
+			if(renamedWithFileNamePattern(originalOperationName, operation.getName(), pattern)) {
+				return true;
+			}
 			if(originalOperationName.contains(pattern.getBefore()) && !pattern.getBefore().isEmpty()) {
 				String originalOperationNameAfterReplacement = originalOperationName.replace(pattern.getBefore(), pattern.getAfter());
 				if(originalOperationNameAfterReplacement.equals(operation.getName()))
@@ -750,11 +753,31 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 		return false;
 	}
 
+	//the rename pattern of a module file name written in kebab case applies to its member names in any case, i.e., is-columnstore.ts renamed to has-columnstore-projection.ts
+	//renames TOGGLE_IS_COLUMNSTORE to TOGGLE_HAS_COLUMNSTORE_PROJECTION and toggleIsColumnstore to toggleHasColumnstoreProjection (compass 5f1e7cdb)
+	private static boolean renamedWithFileNamePattern(String name1, String name2, RenamePattern pattern) {
+		if(!pattern.getBefore().contains("-") && !pattern.getAfter().contains("-")) {
+			return false;
+		}
+		String before = withoutCaseAndSeparators(pattern.getBefore());
+		String after = withoutCaseAndSeparators(pattern.getAfter());
+		String normalizedName1 = withoutCaseAndSeparators(name1);
+		//a member named after the file itself does not follow the rename of the file, i.e., the component WorkspaceContent of workspace-content.tsx is not Collections of collections.tsx
+		return !before.isEmpty() && normalizedName1.length() > before.length() && normalizedName1.contains(before) && normalizedName1.replace(before, after).equals(withoutCaseAndSeparators(name2));
+	}
+
+	private static String withoutCaseAndSeparators(String name) {
+		return name.replace("-", "").replace("_", "").toLowerCase();
+	}
+
 	public boolean containsAttributeWithTheSameRenamePattern(UMLAttribute attribute, RenamePattern pattern) {
 		if(pattern == null)
 			return false;
 		for(UMLAttribute originalAttribute : attributes) {
 			String originalAttributeName = originalAttribute.getName();
+			if(renamedWithFileNamePattern(originalAttributeName, attribute.getName(), pattern)) {
+				return true;
+			}
 			if(originalAttributeName.contains(pattern.getBefore()) && !pattern.getBefore().isEmpty()) {
 				String originalAttributeNameAfterReplacement = originalAttributeName.replace(pattern.getBefore(), pattern.getAfter());
 				if(originalAttributeNameAfterReplacement.equals(attribute.getName()))
@@ -769,6 +792,9 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 		}
 		for(UMLAttribute originalAttribute : enumConstants) {
 			String originalAttributeName = originalAttribute.getName();
+			if(renamedWithFileNamePattern(originalAttributeName, attribute.getName(), pattern)) {
+				return true;
+			}
 			if(originalAttributeName.contains(pattern.getBefore()) && !pattern.getBefore().isEmpty()) {
 				String originalAttributeNameAfterReplacement = originalAttributeName.replace(pattern.getBefore(), pattern.getAfter());
 				if(originalAttributeNameAfterReplacement.equals(attribute.getName()))
@@ -808,12 +834,19 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 		return null;
 	}
 
+	//a constructor named after its class (Java, Kotlin, C++, with the destructors), compared through the names of the classes, while the constructors of the other languages
+	//have the same name in every class (constructor in TypeScript and JavaScript, __init__ in Python) and are compared as the other operations,
+	//i.e., constructor(c, roundNumber) of class Block in block.js and in block.ts (algorand 65ef211b)
+	private static boolean constructorNamedAfterClass(UMLOperation operation) {
+		return operation.isConstructor() && !operation.getName().equals("constructor") && !operation.getName().equals("__init__");
+	}
+
 	public MatchResult hasAttributesAndOperationsWithCommonNames(UMLAbstractClass umlClass) {
 		List<UMLOperation> commonOperations = new ArrayList<UMLOperation>();
 		List<UMLOperation> identicalOperations = new ArrayList<UMLOperation>();
 		int totalOperations = 0;
 		for(UMLOperation operation : operations) {
-			if(!operation.isConstructor() && !operation.overridesObject()) {
+			if(!constructorNamedAfterClass(operation) && !operation.overridesObject()) {
 				totalOperations++;
 	    		if(umlClass.containsOperationWithTheSameName(operation)) {
 	    			commonOperations.add(operation);
@@ -824,7 +857,7 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 			}
 		}
 		for(UMLOperation operation : umlClass.operations) {
-			if(!operation.isConstructor() && !operation.overridesObject()) {
+			if(!constructorNamedAfterClass(operation) && !operation.overridesObject()) {
 				totalOperations++;
 	    		if(this.containsOperationWithTheSameName(operation)) {
 	    			commonOperations.add(operation);
@@ -915,8 +948,8 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 	public MatchResult hasCommonAttributesAndOperations(UMLAbstractClass umlClass) {
 		String commonPrefix = PrefixSuffixUtils.longestCommonPrefix(this.name, umlClass.name);
 		String commonSuffix = PrefixSuffixUtils.longestCommonSuffix(this.name, umlClass.name);
-		String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(this.name);
-		String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(umlClass.name);
+		String[] tokens1 = LeafType.splitCamelCase(this.name);
+		String[] tokens2 = LeafType.splitCamelCase(umlClass.name);
 		int commonTokens = 0;
 		for(String token1 : tokens1) {
 			for(String token2 : tokens2) {
@@ -935,6 +968,7 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 			String diff2 = beginIndexS2 > endIndexS2 ? "" :	umlClass.name.substring(beginIndexS2, endIndexS2);
 			pattern = new RenamePattern(diff1, diff2);
 		}
+		RenamePattern fileNamePattern = moduleFileNamePattern(umlClass);
 		List<UMLOperation> commonOperations = new ArrayList<UMLOperation>();
 		List<UMLOperation> commonConstructors = new ArrayList<UMLOperation>();
 		List<UMLOperation> identicalOperations = new ArrayList<UMLOperation>();
@@ -942,7 +976,7 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 		int totalDefaultOperations = 0;
 		int totalAbstractOperations = 0;
 		for(UMLOperation operation : operations) {
-			if(!operation.isConstructor() && !operation.overridesObject()) {
+			if(!constructorNamedAfterClass(operation) && !operation.overridesObject()) {
 				totalOperations++;
 				if(operation.isAbstract()) {
 					totalAbstractOperations++;
@@ -952,7 +986,8 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 				}
 				if(umlClass.containsOperationWithTheSameSignatureIgnoringChangedTypes(operation) ||
 						(umlClass.containsOperationWithIdenticalComments(operation) && !operation.hasTestAnnotation()) ||
-						(pattern != null && umlClass.containsOperationWithTheSameRenamePattern(operation, pattern.reverse()))) {
+						(pattern != null && umlClass.containsOperationWithTheSameRenamePattern(operation, pattern.reverse())) ||
+						(fileNamePattern != null && umlClass.containsOperationWithTheSameRenamePattern(operation, fileNamePattern.reverse()))) {
 					if(!operation.getName().equals("module.exports"))
 						commonOperations.add(operation);
 				}
@@ -991,7 +1026,7 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 			}
 		}
 		for(UMLOperation operation : umlClass.operations) {
-			if(!operation.isConstructor() && !operation.overridesObject()) {
+			if(!constructorNamedAfterClass(operation) && !operation.overridesObject()) {
 				totalOperations++;
 				if(operation.isAbstract()) {
 					totalAbstractOperations++;
@@ -1001,7 +1036,8 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 				}
 				if(this.containsOperationWithTheSameSignatureIgnoringChangedTypes(operation) ||
 						(this.containsOperationWithIdenticalComments(operation) && !operation.hasTestAnnotation()) ||
-						(pattern != null && this.containsOperationWithTheSameRenamePattern(operation, pattern))) {
+						(pattern != null && this.containsOperationWithTheSameRenamePattern(operation, pattern)) ||
+						(fileNamePattern != null && this.containsOperationWithTheSameRenamePattern(operation, fileNamePattern))) {
 					if(!operation.getName().equals("module.exports"))
 						commonOperations.add(operation);
 				}
@@ -1049,7 +1085,8 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 			if(umlClass.containsAttributeWithTheSameNameIgnoringChangedType(attribute) ||
 					umlClass.containsRenamedAttributeWithIdenticalTypeAndInitializer(attribute) ||
 					umlClass.containsAttributeWithTheSameNameIgnoringCase(attribute) ||
-					(pattern != null && umlClass.containsAttributeWithTheSameRenamePattern(attribute, pattern.reverse()))) {
+					(pattern != null && umlClass.containsAttributeWithTheSameRenamePattern(attribute, pattern.reverse())) ||
+					(fileNamePattern != null && umlClass.containsAttributeWithTheSameRenamePattern(attribute, fileNamePattern.reverse()))) {
 				commonAttributes.add(attribute);
 				if(umlClass.containsIdenticalAttributeIncludingAnnotation(attribute)) {
 					identicalAttributes.add(attribute);
@@ -1067,7 +1104,8 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 			if(this.containsAttributeWithTheSameNameIgnoringChangedType(attribute) ||
 					this.containsRenamedAttributeWithIdenticalTypeAndInitializer(attribute) ||
 					this.containsAttributeWithTheSameNameIgnoringCase(attribute) ||
-					(pattern != null && this.containsAttributeWithTheSameRenamePattern(attribute, pattern))) {
+					(pattern != null && this.containsAttributeWithTheSameRenamePattern(attribute, pattern)) ||
+					(fileNamePattern != null && this.containsAttributeWithTheSameRenamePattern(attribute, fileNamePattern))) {
 				commonAttributes.add(attribute);
 				if(this.containsIdenticalAttributeIncludingAnnotation(attribute)) {
 					identicalAttributes.add(attribute);
@@ -1258,6 +1296,22 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 		return new MatchResult(commonOperations.size(), commonAttributes.size(), identicalOperations.size(), identicalInitializerAttributes, totalOperations, totalAttributes, matchedCompanions, totalCompanions, false);
 	}
 
+	//the rename of the files of two modules, i.e., is-columnstore -> has-columnstore-projection for is-columnstore.ts renamed to has-columnstore-projection.ts
+	private RenamePattern moduleFileNamePattern(UMLAbstractClass umlClass) {
+		if(!(this instanceof UMLClass class1) || !class1.isModule() || !(umlClass instanceof UMLClass class2) || !class2.isModule() ||
+				this.getSourceFile().equals(umlClass.getSourceFile())) {
+			return null;
+		}
+		String fileName1 = fileNameWithoutExtension(this.getSourceFile());
+		String fileName2 = fileNameWithoutExtension(umlClass.getSourceFile());
+		return fileName1.equals(fileName2) ? null : new RenamePattern(fileName1, fileName2);
+	}
+
+	private static String fileNameWithoutExtension(String filePath) {
+		String fileName = filePath.contains("/") ? filePath.substring(filePath.lastIndexOf("/") + 1) : filePath;
+		return fileName.contains(".") ? fileName.substring(0, fileName.lastIndexOf(".")) : fileName;
+	}
+
 	private static boolean containsToken(String input, String[] tokens) {
 		for(String token : tokens) {
 			if(input.contains(token)) {
@@ -1367,8 +1421,8 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 		}
 		boolean emptyAnnotations = this instanceof UMLClass class1 && class1.isAnnotation() && umlClass instanceof UMLClass class2 && class2.isAnnotation() && totalAttributes + totalOperations == 0;
 		if(emptyAnnotations) {
-			String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(this.name);
-			String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(umlClass.name);
+			String[] tokens1 = LeafType.splitCamelCase(this.name);
+			String[] tokens2 = LeafType.splitCamelCase(umlClass.name);
 			int commonTokens = 0;
 			for(String token1 : tokens1) {
 				for(String token2 : tokens2) {
@@ -1463,7 +1517,7 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 		List<UMLOperation> identicalOperations = new ArrayList<UMLOperation>();
 		int totalOperations = 0;
 		for(UMLOperation operation : operations) {
-			if(!operation.isConstructor() && !operation.overridesObject()) {
+			if(!constructorNamedAfterClass(operation) && !operation.overridesObject()) {
 				totalOperations++;
 				if(umlClass.containsOperationWithTheSameSignature(operation)) {
 					commonOperations.add(operation);
@@ -1474,7 +1528,7 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
 			}
 		}
 		for(UMLOperation operation : umlClass.operations) {
-			if(!operation.isConstructor() && !operation.overridesObject()) {
+			if(!constructorNamedAfterClass(operation) && !operation.overridesObject()) {
 				totalOperations++;
 				if(this.containsOperationWithTheSameSignature(operation)) {
 					commonOperations.add(operation);
@@ -1525,6 +1579,20 @@ public abstract class UMLAbstractClass implements AnnotationProvider, CommentPro
     	if(equalAttributes.size() > 0)
     		return attributeWithIdenticalInitializer(equalAttributes, otherAttribute);
     	return null;
+    }
+
+    //an equal attribute not matched yet, as the members of a type alias union can declare equal properties,
+    //i.e., message?: string in { kind: "not-found"; ...; message?: string } | { kind: "forbidden"; ...; message?: string }
+    public UMLAttribute containsUnmatchedAttribute(UMLAttribute otherAttribute, Set<UMLAttribute> matchedAttributes) {
+    	List<UMLAttribute> equalAttributes = new ArrayList<UMLAttribute>();
+    	for(UMLAttribute attribute : attributes) {
+    		if(attribute.equals(otherAttribute) && !matchedAttributes.contains(attribute)) {
+    			equalAttributes.add(attribute);
+    		}
+    	}
+    	if(equalAttributes.size() > 0)
+    		return attributeWithIdenticalInitializer(equalAttributes, otherAttribute);
+    	return containsAttribute(otherAttribute);
     }
 
     //a module can assign the same name more than once, i.e., tool = known_args.tool and later tool = bench_data.tool, and each assignment is an attribute

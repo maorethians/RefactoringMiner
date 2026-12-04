@@ -13,6 +13,7 @@ import org.refactoringminer.astDiff.models.ExtendedMultiMappingStore;
 import org.refactoringminer.astDiff.models.OptimizationData;
 import org.refactoringminer.astDiff.utils.Constants;
 import org.refactoringminer.astDiff.matchers.statement.LeafMatcher;
+import org.refactoringminer.astDiff.matchers.statement.ObjectTypeMatcher;
 import org.refactoringminer.astDiff.utils.Helpers;
 import org.refactoringminer.astDiff.utils.TreeUtilFunctions;
 import org.refactoringminer.util.PathFileUtils;
@@ -51,6 +52,18 @@ public class MethodMatcher extends BodyMapperMatcher{
             srcOperationNode = TreeUtilFunctions.findByLocationInfo(srcTree, umlOperationBodyMapper.getOperation1().getLocationInfo(), LANG1);
             dstOperationNode = TreeUtilFunctions.findByLocationInfo(dstTree, umlOperationBodyMapper.getOperation2().getLocationInfo(), LANG2);
             if (srcOperationNode != null && dstOperationNode != null) {
+            //a declaration of a function, located at its declarator, and a definition of the function, i.e., IsEmptyMatcher IsEmpty(); and inline IsEmptyMatcher IsEmpty() { return {}; },
+            //whose declarators are matched
+            if (srcOperationNode.getType().name.equals(LANG1.FUNCTION_DECLARATOR) && dstOperationNode.getType().name.equals(LANG2.METHOD_DECLARATION)) {
+                Tree declarator = TreeUtilFunctions.findChildByType(dstOperationNode, LANG2.FUNCTION_DECLARATOR);
+                if (declarator != null)
+                    dstOperationNode = declarator;
+            }
+            else if (srcOperationNode.getType().name.equals(LANG1.METHOD_DECLARATION) && dstOperationNode.getType().name.equals(LANG2.FUNCTION_DECLARATOR)) {
+                Tree declarator = TreeUtilFunctions.findChildByType(srcOperationNode, LANG1.FUNCTION_DECLARATOR);
+                if (declarator != null)
+                    srcOperationNode = declarator;
+            }
             if (srcOperationNode == null || !LANG1.isMethod(srcOperationNode.getType().name)) return;
             if (dstOperationNode == null || !LANG2.isMethod(dstOperationNode.getType().name)) return;
             new JavaDocMatcher(optimizationData, umlOperationBodyMapper.getOperation1().getJavadoc(), umlOperationBodyMapper.getOperation2().getJavadoc(), umlOperationBodyMapper.getJavadocDiff(), LANG1, LANG2)
@@ -186,6 +199,7 @@ public class MethodMatcher extends BodyMapperMatcher{
                 if (identifiers != null) {
                     mappingStore.addMapping(identifiers.first, identifiers.second);
                 }
+                matchComputedPropertyNames(srcOperationNode, dstOperationNode, mappingStore);
                 com.github.gumtreediff.utils.Pair<Tree,Tree> colons = Helpers.findPairOfType(srcOperationNode,dstOperationNode,LANG1.COLON,LANG2.COLON);
                 if (colons != null) {
                     mappingStore.addMapping(colons.first, colons.second);
@@ -209,6 +223,8 @@ public class MethodMatcher extends BodyMapperMatcher{
                 if (identifiers != null) {
                     mappingStore.addMapping(identifiers.first, identifiers.second);
                 }
+                //get [_computedKey]() {...}
+                matchComputedPropertyNames(srcOperationNode, dstOperationNode, mappingStore);
                 com.github.gumtreediff.utils.Pair<Tree,Tree> private_identifiers = Helpers.findPairOfType(srcOperationNode,dstOperationNode,LANG1.PRIVATE_PROPERTY_IDENTIFIER,LANG2.PRIVATE_PROPERTY_IDENTIFIER);
                 if (private_identifiers != null) {
                     mappingStore.addMapping(private_identifiers.first, private_identifiers.second);
@@ -234,7 +250,7 @@ public class MethodMatcher extends BodyMapperMatcher{
                     mappingStore.addMapping(t1,t2);
                 }
             }
-            if(srcOperationNode.getType().name.equals(LANG1.PUBLIC_FIELD_DEFINITION) && dstOperationNode.getType().name.equals(LANG2.PUBLIC_FIELD_DEFINITION)) {
+            if(LANG1.isFieldDefinition(srcOperationNode.getType().name) && LANG2.isFieldDefinition(dstOperationNode.getType().name)) {
                 com.github.gumtreediff.utils.Pair<Tree,Tree> identifiers = Helpers.findPairOfType(srcOperationNode,dstOperationNode,LANG1.PROPERTY_IDENTIFIER,LANG2.PROPERTY_IDENTIFIER);
                 if (identifiers != null) {
                     mappingStore.addMapping(identifiers.first, identifiers.second);
@@ -265,7 +281,7 @@ public class MethodMatcher extends BodyMapperMatcher{
                     mappingStore.addMapping(t1,t2);
                 }
             }
-            if(srcOperationNode.getType().name.equals(LANG1.FUNCTION_EXPRESSION) && dstOperationNode.getType().name.equals(LANG2.FUNCTION_EXPRESSION)) {
+            if(LANG1.isFunctionExpression(srcOperationNode.getType().name) && LANG2.isFunctionExpression(dstOperationNode.getType().name)) {
                 if(srcOperationNode.getParent().getType().name.equals(LANG1.PAIR) && dstOperationNode.getParent().getType().name.equals(LANG2.PAIR)) {
                     Tree parent1 = srcOperationNode.getParent();
                     Tree parent2 = dstOperationNode.getParent();
@@ -274,6 +290,7 @@ public class MethodMatcher extends BodyMapperMatcher{
                     if (identifiers != null) {
                         mappingStore.addMapping(identifiers.first, identifiers.second);
                     }
+                    matchComputedPropertyNames(parent1, parent2, mappingStore);
                     com.github.gumtreediff.utils.Pair<Tree,Tree> colons = Helpers.findPairOfType(parent1,parent2,LANG1.COLON,LANG2.COLON);
                     if (colons != null) {
                         mappingStore.addMapping(colons.first, colons.second);
@@ -315,6 +332,11 @@ public class MethodMatcher extends BodyMapperMatcher{
                     com.github.gumtreediff.utils.Pair<Tree,Tree> members = Helpers.findPairOfType(parent1, parent2,LANG1.MEMBER_EXPRESSION,LANG2.MEMBER_EXPRESSION);
                     if (members != null) {
                         mappingStore.addMappingRecursively(members.first, members.second);
+                    }
+                    //the computed names of functions assigned to subscripts, i.e., t["assert" + type] = function (node, opts) {...}
+                    com.github.gumtreediff.utils.Pair<Tree,Tree> subscripts = Helpers.findPairOfType(parent1, parent2,LANG1.SUBSCRIPT_EXPRESSION,LANG2.SUBSCRIPT_EXPRESSION);
+                    if (subscripts != null && subscripts.first.isIsomorphicTo(subscripts.second)) {
+                        mappingStore.addMappingRecursively(subscripts.first, subscripts.second);
                     }
                     com.github.gumtreediff.utils.Pair<Tree,Tree> equals = Helpers.findPairOfType(parent1, parent2,LANG1.EQUAL_OPERATOR,LANG2.EQUAL_OPERATOR);
                     if (equals != null) {
@@ -365,10 +387,14 @@ public class MethodMatcher extends BodyMapperMatcher{
                     }
                 }
             }
-            if(srcOperationNode.getType().name.equals(LANG1.METHOD_SIGNATURE) && dstOperationNode.getType().name.equals(LANG2.METHOD_SIGNATURE)) {
+            if(LANG1.isMethodSignature(srcOperationNode.getType().name) && LANG2.isMethodSignature(dstOperationNode.getType().name)) {
                 com.github.gumtreediff.utils.Pair<Tree,Tree> accessibility_modifiers = Helpers.findPairOfType(srcOperationNode,dstOperationNode,LANG1.ACCESSIBILITY_MODIFIER,LANG2.ACCESSIBILITY_MODIFIER);
                 if (accessibility_modifiers != null) {
                     mappingStore.addMappingRecursively(accessibility_modifiers.first, accessibility_modifiers.second);
+                }
+                com.github.gumtreediff.utils.Pair<Tree,Tree> abstractKeywords = Helpers.findPairOfType(srcOperationNode,dstOperationNode,LANG1.ABSTRACT,LANG2.ABSTRACT);
+                if (abstractKeywords != null) {
+                    mappingStore.addMapping(abstractKeywords.first, abstractKeywords.second);
                 }
                 com.github.gumtreediff.utils.Pair<Tree,Tree> identifiers = Helpers.findPairOfType(srcOperationNode,dstOperationNode,LANG1.PROPERTY_IDENTIFIER,LANG2.PROPERTY_IDENTIFIER);
                 if (identifiers != null) {
@@ -624,6 +650,7 @@ public class MethodMatcher extends BodyMapperMatcher{
                     if (parameters != null) {
                         mappingStore.addMapping(parameters.first, parameters.second);
                         matchParameterSeparators(parameters.first, parameters.second, mappingStore);
+                        matchSelfParameters(parameters.first, parameters.second, mappingStore);
                     }
                     com.github.gumtreediff.utils.Pair<Tree,Tree> arrows = Helpers.findPairOfType(function_definitions.first, function_definitions.second,LANG1.ARROW_PYTHON,LANG2.ARROW_PYTHON);
                     if (arrows != null) {
@@ -641,12 +668,14 @@ public class MethodMatcher extends BodyMapperMatcher{
             }
             }
         } else {
-            //Static Initializers
-            if(srcTree.getType().name.equals(LANG1.MODULE) || srcTree.getType().name.equals(LANG1.PROGRAM))
+            //Static Initializers, and the module containers whose node is the root of the tree
+            //(not the static blocks of the JavaScript and TypeScript classes, which are initializers within the program)
+            boolean initializers = umlOperationBodyMapper.getContainer1() instanceof UMLInitializer && umlOperationBodyMapper.getContainer2() instanceof UMLInitializer;
+            if(!initializers && (srcTree.getType().name.equals(LANG1.MODULE) || srcTree.getType().name.equals(LANG1.PROGRAM)))
                 srcOperationNode = srcTree;
             else
                 srcOperationNode = TreeUtilFunctions.findByLocationInfo(srcTree, umlOperationBodyMapper.getContainer1().getLocationInfo(), LANG1);
-            if(dstTree.getType().name.equals(LANG2.MODULE) || dstTree.getType().name.equals(LANG2.PROGRAM))
+            if(!initializers && (dstTree.getType().name.equals(LANG2.MODULE) || dstTree.getType().name.equals(LANG2.PROGRAM)))
                 dstOperationNode = dstTree;
             else
                 dstOperationNode = TreeUtilFunctions.findByLocationInfo(dstTree, umlOperationBodyMapper.getContainer2().getLocationInfo(), LANG2);
@@ -667,6 +696,11 @@ public class MethodMatcher extends BodyMapperMatcher{
                             Tree dstModifier = TreeUtilFunctions.findChildByType(dstOperationNode, LANG2.MODIFIER);
                             if (srcModifier != null && dstModifier != null)
                                 mappingStore.addMapping(srcModifier, dstModifier);
+                            //the static keyword of the class_static_block of JavaScript and TypeScript
+                            Tree srcStatic = TreeUtilFunctions.findChildByType(srcOperationNode, LANG1.STATIC);
+                            Tree dstStatic = TreeUtilFunctions.findChildByType(dstOperationNode, LANG2.STATIC);
+                            if (srcStatic != null && dstStatic != null)
+                                mappingStore.addMapping(srcStatic, dstStatic);
                         }
                         if (initializer1.getJavadoc() != null && initializer2.getJavadoc() != null) {
                             //Javadoc
@@ -789,11 +823,13 @@ public class MethodMatcher extends BodyMapperMatcher{
                     if(typeAnnotations != null) {
                         mappingStore.addMappingRecursively(typeAnnotations.first, typeAnnotations.second);
                     }
-                    if(declarator1.getParent().getType().name.equals(LANG1.VARIABLE_DECLARATION) && declarator2.getParent().getType().name.equals(LANG2.VARIABLE_DECLARATION)) {
+                    //the declaration with its keyword, i.e., var x = f({...}); or const CollectionModel = AmpersandModel.extend(..., {...});
+                    if(isVariableDeclaration(declarator1.getParent(), LANG1) && isVariableDeclaration(declarator2.getParent(), LANG2)) {
                         mappingStore.addMapping(declarator1.getParent(), declarator2.getParent());
-                        com.github.gumtreediff.utils.Pair<Tree,Tree> var_keywords = Helpers.findPairOfType(declarator1.getParent(),declarator2.getParent(),LANG1.VAR_KEYWORD,LANG2.VAR_KEYWORD);
-                        if(var_keywords != null) {
-                            mappingStore.addMapping(var_keywords.first, var_keywords.second);
+                        Tree keyword1 = declarator1.getParent().getChild(0);
+                        Tree keyword2 = declarator2.getParent().getChild(0);
+                        if(isDeclarationKeyword(keyword1, LANG1) && isDeclarationKeyword(keyword2, LANG2)) {
+                            mappingStore.addMapping(keyword1, keyword2);
                         }
                         com.github.gumtreediff.utils.Pair<Tree,Tree> semicolons = Helpers.findPairOfType(declarator1.getParent(),declarator2.getParent(),LANG1.SEMICOLON,LANG2.SEMICOLON);
                         if(semicolons != null) {
@@ -866,6 +902,30 @@ public class MethodMatcher extends BodyMapperMatcher{
     }
 
     //the separators of the Python keyword-only and positional-only parameters are not parameters, i.e., def f(a, /, b, *, c)
+    //the self and cls parameters of Python methods, which the model does not keep as parameters, in the signature of decorated methods too,
+    //also with a type annotation, i.e., @property def story_check_stale_minutes(self), @classmethod def f(cls), def f(self: Path)
+    private void matchSelfParameters(Tree srcParameters, Tree dstParameters, ExtendedMultiMappingStore mappingStore) {
+        if(srcParameters.getChildren().size() > 0 && dstParameters.getChildren().size() > 0) {
+            Tree firstParam1 = srcParameters.getChild(0);
+            Tree firstParam2 = dstParameters.getChild(0);
+            String name1 = receiverName(firstParam1, LANG1);
+            if(name1 != null && name1.equals(receiverName(firstParam2, LANG2))) {
+                if(firstParam1.isIsoStructuralTo(firstParam2))
+                    mappingStore.addMappingRecursively(firstParam1,firstParam2);
+                else if(firstParam1.getType().name.equals(LANG1.TYPED_PARAMETER) && firstParam2.getType().name.equals(LANG2.TYPED_PARAMETER))
+                    new LeafMatcher(LANG1, LANG2).match(firstParam1,firstParam2,mappingStore);
+            }
+        }
+    }
+
+    //the name of a self or cls parameter, bare or with a type annotation
+    private static String receiverName(Tree parameter, Constants LANG) {
+        Tree name = parameter.getType().name.equals(LANG.TYPED_PARAMETER) && parameter.getChildren().size() > 0 ? parameter.getChild(0) : parameter;
+        if(name.getType().name.equals(LANG.SIMPLE_NAME) && (name.getLabel().equals("self") || name.getLabel().equals("cls")))
+            return name.getLabel();
+        return null;
+    }
+
     private void matchParameterSeparators(Tree srcParameters, Tree dstParameters, ExtendedMultiMappingStore mappingStore) {
         com.github.gumtreediff.utils.Pair<Tree,Tree> keywordSeparators = Helpers.findPairOfType(srcParameters, dstParameters, LANG1.KEYWORD_SEPARATOR, LANG2.KEYWORD_SEPARATOR);
         if (keywordSeparators != null) {
@@ -874,6 +934,14 @@ public class MethodMatcher extends BodyMapperMatcher{
         com.github.gumtreediff.utils.Pair<Tree,Tree> positionalSeparators = Helpers.findPairOfType(srcParameters, dstParameters, LANG1.POSITIONAL_SEPARATOR, LANG2.POSITIONAL_SEPARATOR);
         if (positionalSeparators != null) {
             mappingStore.addMappingRecursively(positionalSeparators.first, positionalSeparators.second);
+        }
+    }
+
+    //the identical computed keys of the object literal members, i.e., [Symbol.iterator]: function* () {...}
+    private void matchComputedPropertyNames(Tree pair1, Tree pair2, ExtendedMultiMappingStore mappingStore) {
+        com.github.gumtreediff.utils.Pair<Tree,Tree> computedNames = Helpers.findPairOfType(pair1,pair2,LANG1.COMPUTED_PROPERTY_NAME,LANG2.COMPUTED_PROPERTY_NAME);
+        if (computedNames != null && TreeUtilFunctions.isIsomorphicTo(computedNames.first, computedNames.second)) {
+            mappingStore.addMappingRecursively(computedNames.first, computedNames.second);
         }
     }
 
@@ -1038,13 +1106,7 @@ public class MethodMatcher extends BodyMapperMatcher{
         if (matched != null) {
             mappingStore.addMapping(matched.first,matched.second);
             matchParameterSeparators(matched.first, matched.second, mappingStore);
-            if(matched.first.getChildren().size() > 0 && matched.second.getChildren().size() > 0) {
-                Tree firstParam1 = matched.first.getChild(0);
-                Tree firstParam2 = matched.second.getChild(0);
-                if(firstParam1.getLabel().equals("self") && firstParam2.getLabel().equals("self")) {
-                    mappingStore.addMapping(firstParam1,firstParam2);
-                }
-            }
+            matchSelfParameters(matched.first, matched.second, mappingStore);
         }
         matched = Helpers.findPairOfType(srcOperationNode,dstOperationNode,LANG1.FORMAL_PARAMETERS,LANG2.FORMAL_PARAMETERS);
         if (matched != null) {
@@ -1147,6 +1209,11 @@ public class MethodMatcher extends BodyMapperMatcher{
             com.github.gumtreediff.utils.Pair<Tree, Tree> templateParameterLists = Helpers.findPairOfType(parent1, parent2,LANG1.TEMPLATE_PARAMETER_LIST,LANG2.TEMPLATE_PARAMETER_LIST);
             if (templateParameterLists != null) {
                 mappingStore.addMappingRecursively(templateParameterLists.first,templateParameterLists.second);
+            }
+            //the requires clause after the template parameters, i.e., requires C<T> in template<typename T> requires C<T> int f(T t);
+            com.github.gumtreediff.utils.Pair<Tree, Tree> requiresClauses = Helpers.findPairOfType(parent1, parent2,LANG1.REQUIRES_CLAUSE,LANG2.REQUIRES_CLAUSE);
+            if (requiresClauses != null) {
+                mappingStore.addMappingRecursively(requiresClauses.first,requiresClauses.second);
             }
             parent1 = parent1.getParent();
             parent2 = parent2.getParent();
@@ -1318,6 +1385,11 @@ public class MethodMatcher extends BodyMapperMatcher{
         com.github.gumtreediff.utils.Pair<Tree,Tree> noexcept = Helpers.findPairOfType(functionDeclarator1,functionDeclarator2,LANG1.NOEXCEPT,LANG2.NOEXCEPT);
         if (noexcept != null) {
             mappingStore.addMappingRecursively(noexcept.first,noexcept.second);
+        }
+        //the trailing requires clause, i.e., requires C<T> in int f(T t) requires C<T>
+        com.github.gumtreediff.utils.Pair<Tree,Tree> requiresClauses = Helpers.findPairOfType(functionDeclarator1,functionDeclarator2,LANG1.REQUIRES_CLAUSE,LANG2.REQUIRES_CLAUSE);
+        if (requiresClauses != null) {
+            mappingStore.addMappingRecursively(requiresClauses.first,requiresClauses.second);
         }
         com.github.gumtreediff.utils.Pair<Tree,Tree> parameter_lists = Helpers.findPairOfType(functionDeclarator1,functionDeclarator2,LANG1.PARAMETER_LIST,LANG2.PARAMETER_LIST);
         if (parameter_lists != null) {
@@ -1541,6 +1613,11 @@ public class MethodMatcher extends BodyMapperMatcher{
             if(srcTypeParam == null || dstTypeParam == null)
                 continue;
             mappingStore.addMappingRecursively(srcTypeParam,dstTypeParam);
+            //the bracketed type parameter list of a Python function, i.e., [T] in async def _in_database[T](...)
+            if (srcTypeParam.getParent().getParent() == srcTree && dstTypeParam.getParent().getParent() == dstTree &&
+                    srcTypeParam.getParent().getType().name.equals(LANG1.TYPE_PARAMETER) && dstTypeParam.getParent().getType().name.equals(LANG2.TYPE_PARAMETER)) {
+                mappingStore.addMapping(srcTypeParam.getParent(), dstTypeParam.getParent());
+            }
             if (srcTypeParam.getParent().getType().name.equals(LANG1.TYPE_PARAMETERS) && dstTypeParam.getParent().getType().name.equals(LANG2.TYPE_PARAMETERS)) {
                 mappingStore.addMapping(srcTypeParam.getParent(), dstTypeParam.getParent());
                 com.github.gumtreediff.utils.Pair<Tree, Tree> matched = Helpers.findPairOfType(srcTypeParam.getParent(),dstTypeParam.getParent(),LANG1.OPENING_TAG,LANG2.OPENING_TAG);
@@ -1616,8 +1693,8 @@ public class MethodMatcher extends BodyMapperMatcher{
             else if(!srcNode.getType().name.equals(LANG1.METHOD_DECLARATION) && !dstNode.getType().name.equals(LANG2.METHOD_DECLARATION)) {
                 new LeafMatcher(LANG1, LANG2).match(srcNode,dstNode,mappingStore);
             }
-            if((srcNode.getParent().getType().name.equals(LANG1.TYPE_ANNOTATION) || srcNode.getParent().getType().name.equals(LANG1.TYPE_PREDICATE_ANNOTATION)) && 
-                    (dstNode.getParent().getType().name.equals(LANG2.TYPE_ANNOTATION) || dstNode.getParent().getType().name.equals(LANG2.TYPE_PREDICATE_ANNOTATION))) {
+            //the return type annotation with its colon, i.e., : T, : x is T, or : asserts x is T
+            if(isReturnTypeAnnotation(srcNode.getParent(), LANG1) && isReturnTypeAnnotation(dstNode.getParent(), LANG2)) {
                 mappingStore.addMapping(srcNode.getParent(), dstNode.getParent());
                 com.github.gumtreediff.utils.Pair<Tree,Tree> matched = Helpers.findPairOfType(srcNode.getParent(),dstNode.getParent(),LANG1.COLON,LANG2.COLON);
                 if (matched != null) {
@@ -1638,6 +1715,21 @@ public class MethodMatcher extends BodyMapperMatcher{
                 new LeafMatcher(LANG1, LANG2).match(srcNode,dstNode,mappingStore);
             }
         }
+    }
+
+    private static boolean isVariableDeclaration(Tree node, Constants LANG) {
+        String type = node.getType().name;
+        return type.equals(LANG.VARIABLE_DECLARATION) || type.equals(LANG.LEXICAL_DECLARATION);
+    }
+
+    private static boolean isDeclarationKeyword(Tree node, Constants LANG) {
+        String type = node.getType().name;
+        return type.equals(LANG.VAR_KEYWORD) || type.equals(LANG.CONST_KEYWORD) || type.equals(LANG.LET_KEYWORD);
+    }
+
+    private static boolean isReturnTypeAnnotation(Tree node, Constants LANG) {
+        String type = node.getType().name;
+        return type.equals(LANG.TYPE_ANNOTATION) || type.equals(LANG.TYPE_PREDICATE_ANNOTATION) || type.equals(LANG.ASSERTS_ANNOTATION);
     }
 
     private void processMethodParameters(Tree srcTree, Tree dstTree, UMLOperationBodyMapper umlOperationBodyMapper, ExtendedMultiMappingStore mappingStore) {
@@ -1697,7 +1789,7 @@ public class MethodMatcher extends BodyMapperMatcher{
             Tree child1 = children1.get(i);
             Tree child2 = children2.get(i);
             if(child1.getType().name.equals(LANG1.OBJECT_TYPE) && child2.getType().name.equals(LANG2.OBJECT_TYPE)) {
-                matchObjectTypes(child1, child2, mappingStore);
+                new ObjectTypeMatcher(LANG1, LANG2).match(child1, child2, mappingStore);
             }
             else if(TreeUtilFunctions.isIsomorphicTo(child1, child2)) {
                 mappingStore.addMappingRecursively(child1, child2);
@@ -1707,119 +1799,6 @@ public class MethodMatcher extends BodyMapperMatcher{
                 mappingStore.addMapping(child1, child2);
             }
         }
-    }
-
-    private void matchObjectTypes(Tree objectType1, Tree objectType2, ExtendedMultiMappingStore mappingStore) {
-        if(TreeUtilFunctions.isIsomorphicTo(objectType1, objectType2)) {
-            mappingStore.addMappingRecursively(objectType1, objectType2);
-            return;
-        }
-        mappingStore.addMapping(objectType1, objectType2);
-        List<Tree> children1 = objectType1.getChildren();
-        List<Tree> children2 = objectType2.getChildren();
-        //the braces
-        if(children1.size() > 0 && children2.size() > 0) {
-            Tree first1 = children1.get(0), first2 = children2.get(0);
-            if(first1.isLeaf() && TreeUtilFunctions.isIsomorphicTo(first1, first2)) {
-                mappingStore.addMapping(first1, first2);
-            }
-            Tree last1 = children1.get(children1.size()-1), last2 = children2.get(children2.size()-1);
-            if(last1.isLeaf() && TreeUtilFunctions.isIsomorphicTo(last1, last2)) {
-                mappingStore.addMapping(last1, last2);
-            }
-        }
-        //the members with the same name, then the remaining members in their order when as many remain on both sides
-        Set<Tree> used = new HashSet<>();
-        List<Tree> remaining1 = new ArrayList<>();
-        for(Tree member1 : children1) {
-            if(member1.isLeaf()) {
-                continue;
-            }
-            String name1 = memberName(member1, LANG1);
-            Tree member2 = null;
-            for(Tree candidate : children2) {
-                if(!candidate.isLeaf() && !used.contains(candidate) && candidate.getType().name.equals(member1.getType().name) &&
-                        name1 != null && name1.equals(memberName(candidate, LANG2))) {
-                    member2 = candidate;
-                    break;
-                }
-            }
-            if(member2 != null) {
-                used.add(member2);
-                matchMembers(member1, member2, mappingStore);
-            }
-            else {
-                remaining1.add(member1);
-            }
-        }
-        List<Tree> remaining2 = new ArrayList<>();
-        for(Tree member2 : children2) {
-            if(!member2.isLeaf() && !used.contains(member2)) {
-                remaining2.add(member2);
-            }
-        }
-        if(remaining1.size() == remaining2.size()) {
-            for(int i=0; i<remaining1.size(); i++) {
-                if(remaining1.get(i).getType().name.equals(remaining2.get(i).getType().name)) {
-                    matchMembers(remaining1.get(i), remaining2.get(i), mappingStore);
-                }
-            }
-        }
-    }
-
-    private void matchMembers(Tree member1, Tree member2, ExtendedMultiMappingStore mappingStore) {
-        matchMemberParts(member1, member2, mappingStore);
-        //the separator following the member, i.e., ; or ,
-        Tree next1 = nextSibling(member1);
-        Tree next2 = nextSibling(member2);
-        if(next1 != null && next2 != null && next1.isLeaf() && next2.isLeaf() && next1.getType().name.equals(next2.getType().name) &&
-                !next1.getType().name.equals(LANG1.CLOSING_CURLY_BRACE)) {
-            mappingStore.addMapping(next1, next2);
-        }
-    }
-
-    //the parts of the paired members, identical ones as a whole, the ones with the same shape by their positions, and a changed one with its identical copy
-    //in the other, i.e., ReactNode in actions?: ReactNode -> actions?: ReactNode | null, or else as a replacement, i.e., PullInsights["refactorings"] -> PullRefactorings
-    private void matchMemberParts(Tree tree1, Tree tree2, ExtendedMultiMappingStore mappingStore) {
-        if(TreeUtilFunctions.isIsomorphicTo(tree1, tree2)) {
-            mappingStore.addMappingRecursively(tree1, tree2);
-            return;
-        }
-        if(tree1.getType().name.equals(tree2.getType().name) && tree1.getChildren().size() == tree2.getChildren().size() && !tree1.isLeaf()) {
-            mappingStore.addMapping(tree1, tree2);
-            for(int i=0; i<tree1.getChildren().size(); i++) {
-                matchMemberParts(tree1.getChild(i), tree2.getChild(i), mappingStore);
-            }
-            return;
-        }
-        for(Tree descendant : tree2.getDescendants()) {
-            if(TreeUtilFunctions.isIsomorphicTo(tree1, descendant)) {
-                mappingStore.addMappingRecursively(tree1, descendant);
-                return;
-            }
-        }
-        for(Tree descendant : tree1.getDescendants()) {
-            if(TreeUtilFunctions.isIsomorphicTo(descendant, tree2)) {
-                mappingStore.addMappingRecursively(descendant, tree2);
-                return;
-            }
-        }
-        new LeafMatcher(LANG1, LANG2).match(tree1, tree2, mappingStore);
-        mappingStore.addMapping(tree1, tree2);
-    }
-
-    private static Tree nextSibling(Tree tree) {
-        Tree parent = tree.getParent();
-        if(parent == null) {
-            return null;
-        }
-        int index = parent.getChildPosition(tree);
-        return index + 1 < parent.getChildren().size() ? parent.getChild(index + 1) : null;
-    }
-
-    private static String memberName(Tree member, Constants LANG) {
-        Tree name = childOfType(member, LANG.PROPERTY_IDENTIFIER);
-        return name != null ? name.getLabel() : null;
     }
 
     private static boolean isParameterWrapper(Tree tree, Constants LANG) {
@@ -1935,13 +1914,20 @@ public class MethodMatcher extends BodyMapperMatcher{
                     Tree t2 = rightTree.getParent().getChild(index2+2);
                     mappingStore.addMapping(t1,t2);
                 }
-                if(leftTree.getParent().getType().name.equals(LANG1.OBJECT_PATTERN) && rightTree.getParent().getType().name.equals(LANG2.OBJECT_PATTERN)) {
+                boolean objectPatterns = leftTree.getParent().getType().name.equals(LANG1.OBJECT_PATTERN) && rightTree.getParent().getType().name.equals(LANG2.OBJECT_PATTERN);
+                //the elements of a tuple parameter, i.e., [owner, repo, issueNumber]: [string, string, number]
+                boolean arrayPatterns = leftTree.getParent().getType().name.equals(LANG1.ARRAY_PATTERN) && rightTree.getParent().getType().name.equals(LANG2.ARRAY_PATTERN);
+                if(objectPatterns || arrayPatterns) {
                     mappingStore.addMapping(leftTree.getParent(),rightTree.getParent());
-                    com.github.gumtreediff.utils.Pair<Tree,Tree> matched = Helpers.findPairOfType(leftTree.getParent(),rightTree.getParent(), LANG1.OPENING_CURLY_BRACE, LANG2.OPENING_CURLY_BRACE);
+                    com.github.gumtreediff.utils.Pair<Tree,Tree> matched = objectPatterns ?
+                            Helpers.findPairOfType(leftTree.getParent(),rightTree.getParent(), LANG1.OPENING_CURLY_BRACE, LANG2.OPENING_CURLY_BRACE) :
+                            Helpers.findPairOfType(leftTree.getParent(),rightTree.getParent(), LANG1.OPENING_SQUARE_BRACKET, LANG2.OPENING_SQUARE_BRACKET);
                     if (matched != null) {
                         mappingStore.addMapping(matched.first,matched.second);
                     }
-                    matched = Helpers.findPairOfType(leftTree.getParent(),rightTree.getParent(), LANG1.CLOSING_CURLY_BRACE, LANG2.CLOSING_CURLY_BRACE);
+                    matched = objectPatterns ?
+                            Helpers.findPairOfType(leftTree.getParent(),rightTree.getParent(), LANG1.CLOSING_CURLY_BRACE, LANG2.CLOSING_CURLY_BRACE) :
+                            Helpers.findPairOfType(leftTree.getParent(),rightTree.getParent(), LANG1.CLOSING_SQUARE_BRACKET, LANG2.CLOSING_SQUARE_BRACKET);
                     if (matched != null) {
                         mappingStore.addMapping(matched.first,matched.second);
                     }

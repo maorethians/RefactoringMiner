@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -24,6 +25,7 @@ import gr.uom.java.xmi.decomposition.AbstractCodeFragment;
 import gr.uom.java.xmi.decomposition.CompositeStatementObject;
 import gr.uom.java.xmi.decomposition.TryStatementObject;
 import gr.uom.java.xmi.decomposition.UMLOperationBodyMapper;
+import gr.uom.java.xmi.decomposition.AbstractStatement;
 import gr.uom.java.xmi.decomposition.VariableDeclaration;
 import gr.uom.java.xmi.diff.UMLClassBaseDiff;
 import gr.uom.java.xmi.diff.UMLModelDiff;
@@ -314,7 +316,7 @@ class CppFileProcessorTest {
 	}
 
 	@Test
-	void prefersActiveCppClassOverInactiveSiblingPreprocessorBranch() {
+	void keepsAttributesOfCppSiblingClassVariants() {
 		String filePath = "src/config.cpp";
 		String fileContent = String.join("\n",
 				"#if defined(UNDEFINED_FEATURE)",
@@ -327,13 +329,10 @@ class CppFileProcessorTest {
 				"};",
 				"#endif") + "\n";
 
-		UMLModel model = processCppModel(filePath, fileContent);
+		List<UMLClass> settingsClasses = classVariants(processCppModel(filePath, fileContent).getClassList(), "Settings", 2);
 
-		List<UMLClass> settingsClasses = model.getClassList().stream()
-				.filter(umlClass -> umlClass.getName().endsWith("Settings"))
-				.toList();
-		assertEquals(1, settingsClasses.size());
-		assertEquals("long", findAttribute(settingsClasses.get(0).getAttributes(), "cacheSize").getType().toString());
+		assertEquals("int", findAttribute(settingsClasses.get(0).getAttributes(), "cacheSize").getType().toString());
+		assertEquals("long", findAttribute(settingsClasses.get(1).getAttributes(), "cacheSize").getType().toString());
 	}
 
 	@Test
@@ -357,7 +356,7 @@ class CppFileProcessorTest {
 	}
 
 	@Test
-	void mergesInactiveOnlyMembersIntoActiveCppSiblingClass() {
+	void keepsMembersOfCppSiblingClassVariantsInTheirVariant() {
 		String filePath = "src/backend.cpp";
 		String fileContent = String.join("\n",
 				"#if defined(UNDEFINED_PLATFORM)",
@@ -372,19 +371,14 @@ class CppFileProcessorTest {
 				"};",
 				"#endif") + "\n";
 
-		UMLModel model = processCppModel(filePath, fileContent);
-		List<UMLClass> backends = model.getClassList().stream()
-				.filter(umlClass -> umlClass.getName().equals("Backend") || umlClass.getName().endsWith(".Backend"))
-				.toList();
+		List<UMLClass> backends = classVariants(processCppModel(filePath, fileContent).getClassList(), "Backend", 2);
 
-		assertEquals(1, backends.size(), model.getClassList().stream().map(UMLClass::getName).toList().toString());
-		List<String> operationNames = backends.get(0).getOperations().stream()
-				.map(UMLOperation::getName)
-				.toList();
-		assertEquals(4, operationNames.size());
-		assertTrue(operationNames.containsAll(List.of("common", "windowsOnly", "posixOnly")));
-		List<UMLOperation> commons = siblingVariants(backends.get(0).getOperations(), "common", 2);
-		assertEquals(1, commons.stream().filter(operation -> bodyContains(operation, "return 2")).count());
+		assertEquals("#if defined(UNDEFINED_PLATFORM)[0]", backends.get(0).getPreprocessorBranch());
+		assertEquals("#if defined(UNDEFINED_PLATFORM)[1]", backends.get(1).getPreprocessorBranch());
+		assertEquals(List.of("common", "windowsOnly"), backends.get(0).getOperations().stream().map(UMLOperation::getName).toList());
+		assertEquals(List.of("common", "posixOnly"), backends.get(1).getOperations().stream().map(UMLOperation::getName).toList());
+		assertTrue(bodyContains(findOperation(backends.get(0).getOperations(), "common"), "return 1"));
+		assertTrue(bodyContains(findOperation(backends.get(1).getOperations(), "common"), "return 2"));
 	}
 
 	@Test
@@ -655,7 +649,7 @@ class CppFileProcessorTest {
 	}
 
 	@Test
-	void keepsVisibilityStateSeparateAcrossMergedCppClassAlternatives() {
+	void keepsVisibilityStateSeparateAcrossCppClassVariants() {
 		String filePath = "src/access.cpp";
 		String fileContent = String.join("\n",
 				"#if 0",
@@ -670,14 +664,14 @@ class CppFileProcessorTest {
 				"};",
 				"#endif") + "\n";
 
-		UMLClass access = findClass(processCppModel(filePath, fileContent).getClassList(), "Access");
+		List<UMLClass> variants = classVariants(processCppModel(filePath, fileContent).getClassList(), "Access", 2);
 
-		assertEquals(Visibility.PRIVATE, findOperation(access.getOperations(), "activeOnly").getVisibility());
-		assertEquals(Visibility.PUBLIC, findOperation(access.getOperations(), "inactiveOnly").getVisibility());
+		assertEquals(Visibility.PUBLIC, findOperation(variants.get(0).getOperations(), "inactiveOnly").getVisibility());
+		assertEquals(Visibility.PRIVATE, findOperation(variants.get(1).getOperations(), "activeOnly").getVisibility());
 	}
 
 	@Test
-	void usesPrivateDefaultVisibilityForMergedCppClassAlternative() {
+	void usesPrivateDefaultVisibilityForCppClassVariant() {
 		String filePath = "src/class-access.cpp";
 		String fileContent = String.join("\n",
 				"#if 0",
@@ -691,14 +685,14 @@ class CppFileProcessorTest {
 				"};",
 				"#endif") + "\n";
 
-		UMLClass access = findClass(processCppModel(filePath, fileContent).getClassList(), "Access");
+		List<UMLClass> variants = classVariants(processCppModel(filePath, fileContent).getClassList(), "Access", 2);
 
-		assertEquals(Visibility.PUBLIC, findOperation(access.getOperations(), "activeOnly").getVisibility());
-		assertEquals(Visibility.PRIVATE, findOperation(access.getOperations(), "inactiveOnly").getVisibility());
+		assertEquals(Visibility.PRIVATE, findOperation(variants.get(0).getOperations(), "inactiveOnly").getVisibility());
+		assertEquals(Visibility.PUBLIC, findOperation(variants.get(1).getOperations(), "activeOnly").getVisibility());
 	}
 
 	@Test
-	void keepsDefaultVisibilitySpecificToEachMergedCppCompositeAlternative() {
+	void keepsDefaultVisibilitySpecificToEachCppCompositeVariant() {
 		String filePath = "src/mixed-composite-access.cpp";
 		String fileContent = String.join("\n",
 				"#if 0",
@@ -712,10 +706,42 @@ class CppFileProcessorTest {
 				"};",
 				"#endif") + "\n";
 
-		UMLClass access = findClass(processCppModel(filePath, fileContent).getClassList(), "Access");
+		List<UMLClass> variants = classVariants(processCppModel(filePath, fileContent).getClassList(), "Access", 2);
 
-		assertEquals(Visibility.PUBLIC, findOperation(access.getOperations(), "activeOnly").getVisibility());
-		assertEquals(Visibility.PUBLIC, findOperation(access.getOperations(), "inactiveOnly").getVisibility());
+		assertEquals(Visibility.PUBLIC, findOperation(variants.get(0).getOperations(), "inactiveOnly").getVisibility());
+		assertEquals(Visibility.PUBLIC, findOperation(variants.get(1).getOperations(), "activeOnly").getVisibility());
+	}
+
+	@Test
+	void namesUnnamedEnumsAndKeepsVariablesOfTypeDefinitions() {
+		// B-021: linux de0d3dc0e8 atari_pamsnet.c enum {UNKNOWN1=3, READPKT=8, ...}; and static struct nic_pkt_s {...} *nic_packet = 0;
+		String filePath = "drivers/net/types.c";
+		String fileContent = String.join("\n",
+				"enum {UNKNOWN1=3, READPKT=8, UNKNOWN2};",
+				"typedef enum {T1, T2} T;",
+				"enum {V1, V2} v;",
+				"static struct nic_pkt_s {",
+				"	unsigned char buffer[2048];",
+				"} *nic_packet = 0;",
+				"typedef struct { int y; } TS;",
+				"#ifdef X",
+				"enum E {A, B};",
+				"#else",
+				"enum E {A, C};",
+				"#endif") + "\n";
+
+		UMLModel model = processCppModel(filePath, fileContent);
+
+		assertEquals(List.of("UNKNOWN1", "READPKT", "UNKNOWN2"), findClass(model.getClassList(), "UNKNOWN1").getEnumConstants().stream().map(UMLEnumConstant::getName).toList());
+		assertEquals(List.of("T1", "T2"), findClass(model.getClassList(), "T").getEnumConstants().stream().map(UMLEnumConstant::getName).toList());
+		assertEquals(List.of("V1", "V2"), findClass(model.getClassList(), "v").getEnumConstants().stream().map(UMLEnumConstant::getName).toList());
+		UMLClass module = model.getClassList().stream().filter(UMLClass::isModule).findFirst().orElseThrow();
+		assertEquals(List.of("v", "nic_packet"), module.getAttributes().stream().map(UMLAttribute::getName).toList());
+		assertEquals("struct nic_pkt_s*", findAttribute(module.getAttributes(), "nic_packet").getType().toString());
+		assertTrue(findAttribute(module.getAttributes(), "nic_packet").isStatic());
+		List<UMLClass> enums = classVariants(model.getClassList(), "E", 2);
+		assertEquals(List.of("A", "B"), enums.get(0).getEnumConstants().stream().map(UMLEnumConstant::getName).toList());
+		assertEquals(List.of("A", "C"), enums.get(1).getEnumConstants().stream().map(UMLEnumConstant::getName).toList());
 	}
 
 	@Test
@@ -734,10 +760,12 @@ class CppFileProcessorTest {
 				"};",
 				"#endif") + "\n";
 
-		UMLClass reader = findClass(processCppModel(filePath, fileContent).getClassList(), "Reader");
+		List<UMLClass> readers = classVariants(processCppModel(filePath, fileContent).getClassList(), "Reader", 2);
 
-		assertEquals(2, reader.getOperations().stream().filter(operation -> operation.getName().equals("value")).count());
-		assertEquals(2, reader.getOperations().stream().filter(operation -> operation.getName().equals("access")).count());
+		for(UMLClass reader : readers) {
+			assertEquals(1, reader.getOperations().stream().filter(operation -> operation.getName().equals("value")).count());
+			assertEquals(1, reader.getOperations().stream().filter(operation -> operation.getName().equals("access")).count());
+		}
 	}
 
 	@Test
@@ -788,7 +816,7 @@ class CppFileProcessorTest {
 				"#endif") + "\n";
 
 		List<UMLTypeAlias> aliases = findClass(processCppModel(filePath, fileContent).getClassList(), "conditional-alias").getTypeAliasList().stream()
-				.filter(alias -> alias.getName().equals("Size"))
+				.filter(alias -> alias.getNonQualifiedName().equals("Size"))
 				.toList();
 
 		assertEquals(1, aliases.size());
@@ -1344,6 +1372,103 @@ class CppFileProcessorTest {
 		assertEquals(Visibility.PUBLIC, visible.getVisibility());
 	}
 
+	@Test
+	void processesVariableOfQualifiedUnnamedStruct() {
+		// the specifier of static const struct {...} is const struct, which made the unnamed struct and its variable disappear from the model
+		String filePath = "kernel/signal.c";
+		String fileContent = String.join("\n",
+				"static const struct {",
+				"  unsigned char limit, layout;",
+				"} sig_sicodes[] = {",
+				"  [SIGILL] = { NSIGILL, SIL_FAULT },",
+				"};") + "\n";
+
+		UMLModel model = processCppModel(filePath, fileContent);
+
+		UMLClass module = findClass(model.getClassList(), "signal");
+		assertEquals(List.of("sig_sicodes"), module.getAttributes().stream().map(UMLAttribute::getName).toList());
+		assertTrue(model.getClassList().stream().anyMatch(c -> c.getName().equals("signal.sig_sicodes")));
+	}
+
+	@Test
+	void typesFunctionPointersByTheirSignature() {
+		// a function pointer parameter or variable was typed by the return type of the function it points to, i.e., void for void (*init)(void)
+		String filePath = "callbacks.cpp";
+		String fileContent = String.join("\n",
+				"struct handlers {",
+				"  int (*compare)(const std::vector<int>&, long);",
+				"};",
+				"void once(once_t *state, void (*init)(void)) {",
+				"  void (*log)(const char*, ...) = printf;",
+				"}") + "\n";
+
+		UMLModel model = processCppModel(filePath, fileContent);
+
+		// a function pointer member is an operation with the return type of the function it points to
+		UMLOperation compare = findOperation(findClass(model.getClassList(), "callbacks.handlers").getOperations(), "compare");
+		assertEquals("int", compare.getReturnParameter().getType().toString());
+		UMLOperation once = findOperation(findClass(model.getClassList(), "callbacks").getOperations(), "once");
+		assertEquals(List.of("once_t*", "void (*)(void)"), once.getParameterTypeList().stream().map(UMLType::toString).toList());
+		assertEquals("void (*)(const char*, ...)", once.getBody().getAllVariableDeclarations().get(0).getType().toString());
+	}
+
+	@Test
+	void processesLoopMacroWithoutBracesAsCall() {
+		// CDT parsed for_each_possible_cpu(cpu) followed by a statement as the declaration of cpu with the type for_each_possible_cpu
+		String filePath = "kernel/fork.c";
+		String fileContent = String.join("\n",
+				"int nr_processes(void) {",
+				"  int cpu;",
+				"  int total = 0;",
+				"  for_each_possible_cpu(cpu)",
+				"    total += per_cpu(process_counts, cpu);",
+				"  for_each_thread(leader, parent) {",
+				"    total++;",
+				"  }",
+				"  return total;",
+				"}") + "\n";
+
+		UMLModel model = processCppModel(filePath, fileContent);
+
+		UMLOperation operation = findOperation(model.getClassList().get(0).getOperations(), "nr_processes");
+		assertEquals(List.of("int cpu;", "int total = 0;", "for_each_possible_cpu(cpu)", "total += per_cpu(process_counts, cpu);", "for_each_thread(leader, parent)", "{", "return total;"),
+				operation.getBody().getCompositeStatement().getStatements().stream().map(AbstractStatement::getString).map(String::strip).toList());
+		assertEquals(CodeElementType.EXPRESSION_STATEMENT, operation.getBody().getCompositeStatement().getStatements().get(2).getLocationInfo().getCodeElementType());
+		assertEquals(List.of("cpu", "total"), operation.getBody().getAllVariableDeclarations().stream().map(VariableDeclaration::getVariableName).toList());
+	}
+
+	@Test
+	void processesQtClassMacros() {
+		// Q_OBJECT, Q_PROPERTY and the access specifiers with signals and slots made CDT parse the members as problems
+		String filePath = "src/catalog.h";
+		String fileContent = String.join("\n",
+				"#include <QObject>",
+				"class Catalog : public QObject {",
+				"  Q_OBJECT",
+				"  Q_PROPERTY(int count READ count NOTIFY countChanged)",
+				"public:",
+				"  Q_INVOKABLE int count() const { return count_; }",
+				"public slots:",
+				"  void drop(int id) { count_--; emit countChanged(count_); }",
+				"signals:",
+				"  void countChanged(int count);",
+				"private:",
+				"  Q_DISABLE_COPY(Catalog)",
+				"  int count_;",
+				"};",
+				"Q_DECLARE_METATYPE(Catalog*)") + "\n";
+
+		UMLModel model = processCppModel(filePath, fileContent);
+
+		UMLClass catalog = findClass(model.getClassList(), "Catalog");
+		assertEquals(List.of("count", "drop", "countChanged"), catalog.getOperations().stream().map(UMLOperation::getName).toList());
+		assertEquals(Visibility.PUBLIC, findOperation(catalog.getOperations(), "drop").getVisibility());
+		assertEquals(Visibility.PUBLIC, findOperation(catalog.getOperations(), "countChanged").getVisibility());
+		assertEquals(List.of("count_--;", "countChanged(count_);"), findOperation(catalog.getOperations(), "drop").getBody()
+				.getCompositeStatement().getStatements().stream().map(AbstractCodeFragment::getString).map(String::strip).toList());
+		assertEquals(Visibility.PRIVATE, findAttribute(catalog.getAttributes(), "count_").getVisibility());
+	}
+
 	private static void assertContainsLocation(List<LocationInfo> locations, int startOffset, int length) {
 		assertTrue(locations.stream().anyMatch(location ->
 				location.getStartOffset() == startOffset && location.getLength() == length),
@@ -1587,6 +1712,17 @@ class CppFileProcessorTest {
 		return operation.getBody().getCompositeStatement().getLeaves().stream().anyMatch(leaf -> leaf.getString().contains(text));
 	}
 
+	//the variants of a class in sibling preprocessor branches, in their order in the file, each identified by its branch
+	private static List<UMLClass> classVariants(List<UMLClass> classes, String name, int count) {
+		List<UMLClass> variants = classes.stream()
+				.filter(umlClass -> umlClass.getName().equals(name) || umlClass.getName().endsWith("." + name))
+				.sorted(Comparator.comparingInt(umlClass -> umlClass.getLocationInfo().getStartOffset()))
+				.toList();
+		assertEquals(count, variants.size(), classes.stream().map(UMLClass::getName).toList().toString());
+		assertEquals(count, variants.stream().map(UMLClass::getPreprocessorBranch).filter(Objects::nonNull).distinct().count());
+		return variants;
+	}
+
 	private static UMLClass findClass(List<UMLClass> classes, String name) {
 		return classes.stream()
 				.filter(umlClass -> umlClass.getName().equals(name) || umlClass.getName().endsWith("." + name))
@@ -1596,7 +1732,7 @@ class CppFileProcessorTest {
 
 	private static UMLTypeAlias findTypeAlias(UMLClass umlClass, String name) {
 		return umlClass.getTypeAliasList().stream()
-				.filter(typeAlias -> typeAlias.getName().equals(name))
+				.filter(typeAlias -> typeAlias.getNonQualifiedName().equals(name))
 				.findFirst()
 				.orElseThrow(() -> new AssertionError("Expected type alias: " + name));
 	}

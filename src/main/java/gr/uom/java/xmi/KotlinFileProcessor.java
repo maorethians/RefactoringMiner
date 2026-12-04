@@ -19,6 +19,13 @@ import org.jetbrains.kotlin.com.intellij.psi.PsiElement;
 import org.jetbrains.kotlin.com.intellij.psi.PsiFile;
 import org.jetbrains.kotlin.com.intellij.psi.PsiRecursiveElementVisitor;
 import org.jetbrains.kotlin.com.intellij.psi.impl.PsiFileFactoryImpl;
+import org.jetbrains.kotlin.com.intellij.psi.PsiFileFactory;
+import org.jetbrains.kotlin.com.intellij.psi.util.PsiTreeUtil;
+import org.jetbrains.kotlin.com.intellij.openapi.util.Disposer;
+import org.jetbrains.kotlin.cli.CompilerConfigurationCreationKt;
+import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles;
+import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment;
+import org.jetbrains.kotlin.config.CompilerConfiguration;
 import org.jetbrains.kotlin.idea.KotlinLanguage;
 import org.jetbrains.kotlin.kdoc.psi.api.KDoc;
 import org.jetbrains.kotlin.name.FqName;
@@ -151,6 +158,32 @@ public class KotlinFileProcessor {
 		return doc;
 	}
 
+	//a single environment for parsing commented code, created when the first comment is parsed
+	private static PsiFileFactoryImpl commentedCodeFactory;
+
+	//the operations declared in the code of a comment, as the model represents them, or null when the code has syntax errors,
+	//i.e., // fun close() { socket.close() }; synchronized, since the PSI factory is shared by the threads
+	public static synchronized List<UMLOperation> parseOperations(String filePath, String code) {
+		if(commentedCodeFactory == null) {
+			KotlinCoreEnvironment environment = KotlinCoreEnvironment.createForProduction(
+					Disposer.newDisposable(),
+					CompilerConfigurationCreationKt.create(CompilerConfiguration.Companion),
+					EnvironmentConfigFiles.JVM_CONFIG_FILES);
+			commentedCodeFactory = (PsiFileFactoryImpl) PsiFileFactory.getInstance(environment.getProject());
+		}
+		PsiFile psiFile = commentedCodeFactory.createFileFromText(filePath, KotlinLanguage.INSTANCE, code);
+		if(PsiTreeUtil.hasErrorElements(psiFile)) {
+			return null;
+		}
+		UMLModel model = new UMLModel(Set.of());
+		new KotlinFileProcessor(model).processKotlinFile(filePath, code, false, commentedCodeFactory);
+		List<UMLOperation> operations = new ArrayList<UMLOperation>();
+		for(UMLClass umlClass : model.getClassList()) {
+			operations.addAll(umlClass.getOperations());
+		}
+		return operations;
+	}
+
 	public void processKotlinFile(String filePath, String fileContent, boolean astDiff, PsiFileFactoryImpl factory) {
 		PsiFile psiFile = factory.createFileFromText(filePath, KotlinLanguage.INSTANCE, fileContent);
 		KtFile ktFile = (KtFile)psiFile;
@@ -262,6 +295,12 @@ public class KotlinFileProcessor {
 				LocationInfo typeAliasLocationInfo = new LocationInfo(ktFile, sourceFolder, filePath, typeAlias, CodeElementType.TYPE_ALIAS);
 				UMLType rightType = UMLType.extractTypeObject(ktFile, sourceFolder, filePath, fileContent, typeReference, 0);
 				UMLTypeAlias umlTypeAlias = new UMLTypeAlias(typeAlias.getName(), rightType, typeAliasLocationInfo);
+				if (typeAlias.hasModifier(PRIVATE_KEYWORD)) {
+					umlTypeAlias.setVisibility(Visibility.PRIVATE);
+				}
+				else if (typeAlias.hasModifier(INTERNAL_KEYWORD)) {
+					umlTypeAlias.setVisibility(Visibility.INTERNAL);
+				}
 				for(KtTypeParameter typeParameter : typeAlias.getTypeParameters()) {
 					LocationInfo typeParameterLocation = generateLocationInfo(ktFile, sourceFolder, filePath, typeParameter, CodeElementType.TYPE_PARAMETER);
 					UMLTypeParameter umlTypeParameter = new UMLTypeParameter(typeParameter.getName(), typeParameterLocation);
@@ -972,6 +1011,9 @@ public class KotlinFileProcessor {
 		UMLType typeObject = UMLType.extractTypeObject(ktFile, sourceFolder, filePath, fileContent, type, 0);
 		LocationInfo locationInfo = generateLocationInfo(ktFile, sourceFolder, filePath, property, CodeElementType.FIELD_DECLARATION);
 		UMLAttribute umlAttribute = new UMLAttribute(property.getName(), typeObject, locationInfo, className);
+		if(property.getReceiverTypeReference() != null) {
+			umlAttribute.setReceiverType(UMLType.extractTypeObject(ktFile, sourceFolder, filePath, fileContent, property.getReceiverTypeReference(), 0));
+		}
 		VariableDeclaration variableDeclaration = new VariableDeclaration(ktFile, sourceFolder, filePath, property, umlAttribute, new LinkedHashMap<>(), fileContent, parentLocationInfo);
 		variableDeclaration.setAttribute(true);
 		umlAttribute.setVariableDeclaration(variableDeclaration);

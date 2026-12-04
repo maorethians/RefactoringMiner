@@ -34,7 +34,6 @@ public enum RefactoringType {
 	EXTRACT_AND_MOVE_OPERATION("Extract And Move Method", "Extract And Move Method (.+) extracted from (.+) in class (.+) & moved to class (.+)"),
 	MOVE_AND_INLINE_OPERATION("Move And Inline Method", "Move And Inline Method (.+) moved from class (.+) to class (.+) & inlined to (.+)"),
 	REPLACE_ANONYMOUS_WITH_CLASS("Replace Anonymous With Class", "Replace Anonymous With Class (.+) with (.+)"),
-	INTRODUCE_POLYMORPHISM("Introduce Polymorphism", ".+"),
 	RENAME_PACKAGE("Rename Package", "Rename Package (.+) to (.+)"),
 	MOVE_PACKAGE("Move Package", "Move Package (.+) to (.+)"),
 	EXTRACT_VARIABLE("Extract Variable", "Extract Variable (.+) in method (.+) from class (.+)"),
@@ -121,7 +120,13 @@ public enum RefactoringType {
 	REPLACE_ASSERTION_WITH_ASSUMPTION("Replace Assertion With Assumption", "Replace Assertion With Assumption (.+) to (.+) in method (.+) from class (.+)"),
 	REPLACE_IGNORE_WITH_ASSUMPTION("Replace Ignore With Assumption", "Replace Ignore With Assumption (.+) to (.+) in method (.+) from class (.+)"),
 	EXTRACT_FIXTURE("Extract Fixture", "Extract Fixture (.+) extracted from (.+) in class (.+)"),
-	MOVE_ANNOTATION("Move Annotation", "Move Annotation (.+) from (.+) to (.+)");
+	MOVE_ANNOTATION("Move Annotation", "Move Annotation (.+) from (.+) to (.+)"),
+	SPLIT_FIXTURE("Split Fixture", "Split Fixture (.+) split from (.+) in class (.+)"),
+	EXTRACT_TYPE_ALIAS("Extract Type Alias", "Extract Type Alias (.+) in (?:method|attribute|type alias) (.+?)(?: from class (.+))?"),
+	MOVE_TYPE_ALIAS("Move Type Alias", "Move Type Alias (.+) moved to (.+)"),
+	RENAME_TYPE_ALIAS("Rename Type Alias", "Rename Type Alias (.+) renamed to (.+)"),
+	MOVE_RENAME_TYPE_ALIAS("Move And Rename Type Alias", "Move And Rename Type Alias (.+) moved and renamed to (.+)"),
+	CHANGE_TYPE_ALIAS_ACCESS_MODIFIER("Change Type Alias Access Modifier", "Change Type Alias Access Modifier (.+) to (.+) in type alias (.+)");
 
 	private String displayName;
 	private Pattern regex;
@@ -236,7 +241,13 @@ public enum RefactoringType {
 		REPLACE_ASSERTION_WITH_ASSUMPTION,
 		REPLACE_IGNORE_WITH_ASSUMPTION,
 		EXTRACT_FIXTURE,
-		MOVE_ANNOTATION
+		MOVE_ANNOTATION,
+		SPLIT_FIXTURE,
+		EXTRACT_TYPE_ALIAS,
+		MOVE_TYPE_ALIAS,
+		RENAME_TYPE_ALIAS,
+		MOVE_RENAME_TYPE_ALIAS,
+		CHANGE_TYPE_ALIAS_ACCESS_MODIFIER
 	};
 
 	private RefactoringType(String displayName, String regex, int ... aggregateGroups) {
@@ -294,6 +305,9 @@ public enum RefactoringType {
             switch (refType) {
             case RENAME_CLASS:
             case MOVE_CLASS:
+            case MOVE_TYPE_ALIAS:
+            case RENAME_TYPE_ALIAS:
+            case MOVE_RENAME_TYPE_ALIAS:
             case RENAME_PACKAGE: {
                 String entityBefore = m.group(1);
                 String entityAfter = m.group(2);

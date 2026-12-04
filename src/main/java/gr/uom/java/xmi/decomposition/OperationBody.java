@@ -2,6 +2,7 @@ package gr.uom.java.xmi.decomposition;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -59,27 +60,6 @@ public abstract class OperationBody {
 		for(VariableDeclaration v : variables) {
 			removeFromActiveVariableDeclarations(v);
 		}
-	}
-
-	public double builderStatementRatio() {
-		List<AbstractStatement> fragments = compositeStatement.getStatements();
-		int builderCount = 0;
-		for(AbstractCodeFragment fragment : fragments) {
-			AbstractCall invocation = fragment.invocationCoveringEntireFragment();
-			if(invocation == null) {
-				invocation = fragment.assignmentInvocationCoveringEntireStatement();
-			}
-			if(invocation instanceof OperationInvocation) {
-				OperationInvocation inv = (OperationInvocation)invocation;
-				if(inv.numberOfSubExpressions() > 3) {
-					builderCount++;
-				}
-			}
-		}
-		//fragments.size() == 1 corresponds to a single-statement method
-		if(fragments.size() > 1)
-			return (double)builderCount/(double)fragments.size();
-		return 0;
 	}
 
 	public int statementCount() {
@@ -171,6 +151,9 @@ public abstract class OperationBody {
 				}
 			}
 		}
+		//the names each statement may use, computed once instead of matching every variable of the statement against every active variable
+		Map<AbstractCodeFragment, Set<String>> namesUsed = new IdentityHashMap<>();
+		String namesUsedThisDot = null;
 		for(String variableName : activeVariableDeclarations.keySet()) {
 			Set<VariableDeclaration> variableDeclarations = activeVariableDeclarations.get(variableName);
 			for(VariableDeclaration variableDeclaration : variableDeclarations) {
@@ -182,9 +165,19 @@ public abstract class OperationBody {
 				if(variableDeclaration.isAttribute() && variableDeclarations.size() > 1) {
 					localVariableWithSameName = true;
 				}
-				variableDeclaration.addStatementInScope(statement, localVariableWithSameName);
+				String thisDot = variableDeclaration.getThisDot();
+				if(!thisDot.equals(namesUsedThisDot)) {
+					namesUsed.clear();
+					namesUsedThisDot = thisDot;
+				}
+				String name = variableDeclaration.getVariableName();
+				if(namesUsed.computeIfAbsent(statement, s -> VariableDeclaration.namesUsedInScope(s, thisDot)).contains(name)) {
+					variableDeclaration.addStatementInScope(statement, localVariableWithSameName);
+				}
 				for(AbstractCodeFragment nestedStatement : nestedStatements) {
-					variableDeclaration.addStatementInScope(nestedStatement, localVariableWithSameName);
+					if(namesUsed.computeIfAbsent(nestedStatement, s -> VariableDeclaration.namesUsedInScope(s, thisDot)).contains(name)) {
+						variableDeclaration.addStatementInScope(nestedStatement, localVariableWithSameName);
+					}
 				}
 			}
 		}

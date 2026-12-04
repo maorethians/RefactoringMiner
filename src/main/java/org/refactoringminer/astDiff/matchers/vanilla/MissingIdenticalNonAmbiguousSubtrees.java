@@ -43,12 +43,20 @@ public class MissingIdenticalNonAmbiguousSubtrees extends GreedySubtreeMatcher i
     protected Tree src;
     protected Tree dst;
     protected ExtendedMultiMappingStore mappings;
+    //the source subtrees containing a comment, the only subtrees in which onlyCommentsMappedWithin can hold
+    private Set<Tree> srcTreesWithComments;
 
     @Override
     public void match(Tree src, Tree dst, ExtendedMultiMappingStore mappingStore) {
         this.src = src;
         this.dst = dst;
         this.mappings = mappingStore;
+        this.srcTreesWithComments = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Tree tree : src.preOrder()) {
+            if (isComment(tree)) {
+                for (Tree ancestor = tree; ancestor != null && srcTreesWithComments.add(ancestor); ancestor = ancestor.getParent());
+            }
+        }
 
         var multiMappings = new MultiMappingStore();
         PriorityTreeQueue srcTrees = new DefaultPriorityTreeQueue(src, this.minPriority, this.priorityCalculator);
@@ -73,7 +81,8 @@ public class MissingIdenticalNonAmbiguousSubtrees extends GreedySubtreeMatcher i
                     if (TreeUtilFunctions.isIsomorphicTo(currentSrc, currentDst)) {
                         if (srcMapped == null)
                             srcMapped = mappingStore.isSrcMappedConsideringSubTrees(currentSrc);
-                        if (!srcMapped && !dstMapped.computeIfAbsent(currentDst, mappingStore::isDstMappedConsideringSubTrees))
+                        boolean free = !srcMapped && !dstMapped.computeIfAbsent(currentDst, mappingStore::isDstMappedConsideringSubTrees);
+                        if (free || onlyCommentsMappedWithin(currentSrc, currentDst))
                             multiMappings.addMapping(currentSrc, currentDst);
                     }
             }
@@ -88,6 +97,32 @@ public class MissingIdenticalNonAmbiguousSubtrees extends GreedySubtreeMatcher i
 
         filterMappings(multiMappings);
     }
+    //the subtrees whose only mapped nodes are comments mapped to the comments at the same place in the other subtree,
+    //i.e., the comment of if (x) { /* gzip header */ ... } mapped by the comment pairing, while the rest of the statement is identical and unmapped
+    private boolean onlyCommentsMappedWithin(Tree src, Tree dst) {
+        if (!srcTreesWithComments.contains(src))
+            return false;
+        //the subtrees are isomorphic, so their nodes are visited in pairs, and the walk stops at the first mapped node that is not a comment, usually the root
+        Iterator<Tree> srcNodes = src.preOrder().iterator();
+        Iterator<Tree> dstNodes = dst.preOrder().iterator();
+        boolean comment = false;
+        while (srcNodes.hasNext() && dstNodes.hasNext()) {
+            Tree srcNode = srcNodes.next(), dstNode = dstNodes.next();
+            boolean srcNodeMapped = mappings.isSrcMapped(srcNode), dstNodeMapped = mappings.isDstMapped(dstNode);
+            if (!srcNodeMapped && !dstNodeMapped)
+                continue;
+            if (!isComment(srcNode) || !srcNodeMapped || !dstNodeMapped || !mappings.getDsts(srcNode).equals(Set.of(dstNode)) || !mappings.getSrcs(dstNode).equals(Set.of(srcNode)))
+                return false;
+            comment = true;
+        }
+        return comment;
+    }
+
+    private boolean isComment(Tree tree) {
+        String type = tree.getType().name;
+        return type.equals(LANG1.LINE_COMMENT) || type.equals(LANG1.BLOCK_COMMENT) || type.equals(LANG1.JAVA_DOC);
+    }
+
     public void filterMappings(MultiMappingStore multiMappings) {
         List<Mapping> ambiguousList = new ArrayList<>();
         Set<Tree> ignored = new HashSet<>();

@@ -1,5 +1,6 @@
 package gr.uom.java.xmi;
 
+import gr.uom.java.xmi.decomposition.TypeScriptFlattener;
 import gr.uom.java.xmi.decomposition.CppVisitor;
 
 import static gr.uom.java.xmi.decomposition.Visitor.stringify;
@@ -14,12 +15,17 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 import org.eclipse.cdt.core.dom.ast.IASTDeclSpecifier;
+import org.eclipse.cdt.core.dom.ast.IASTCompositeTypeSpecifier;
+import org.eclipse.cdt.core.dom.ast.IASTEnumerationSpecifier;
 import org.eclipse.cdt.core.dom.ast.IASTNode;
 import org.eclipse.cdt.core.dom.ast.IASTNodeLocation;
 import org.eclipse.cdt.core.dom.ast.IASTMacroExpansionLocation;
 import org.eclipse.cdt.core.dom.ast.IASTPreprocessorMacroDefinition;
 import org.eclipse.cdt.core.dom.ast.IASTPreprocessorFunctionStyleMacroDefinition;
 import org.eclipse.cdt.core.dom.ast.IASTDeclarator;
+import org.eclipse.cdt.core.dom.ast.IASTFunctionDeclarator;
+import org.eclipse.cdt.core.dom.ast.IASTParameterDeclaration;
+import org.eclipse.cdt.core.dom.ast.IASTStandardFunctionDeclarator;
 import org.eclipse.cdt.core.dom.ast.IASTPointerOperator;
 import org.eclipse.cdt.core.dom.ast.IASTPointer;
 import org.eclipse.cdt.core.dom.ast.ASTSignatureUtil;
@@ -80,6 +86,8 @@ import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsInferType;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsIntersectionType;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsKeywordType;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsLitType;
+import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsMappedType;
+import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTplLitType;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsMethodSignature;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsOptionalType;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsParenthesizedType;
@@ -104,7 +112,7 @@ import gr.uom.java.xmi.diff.CodeRange;
 import gr.uom.java.xmi.diff.StringDistance;
 import gr.uom.java.xmi.diff.UMLTypeParameterDiff;
 
-public abstract class UMLType implements Serializable, LocationInfoProvider, AnnotationProvider {
+public abstract class UMLType implements Serializable, AnnotationProvider {
 	private LocationInfo locationInfo;
 	private int arrayDimension;
 	private boolean parameterized;
@@ -195,7 +203,7 @@ public abstract class UMLType implements Serializable, LocationInfoProvider, Ann
 	private boolean equalTypeArguments(UMLType type) {
 		String thisTypeArguments = this.typeArgumentsToString();
 		String otherTypeArguments = type.typeArgumentsToString();
-		if((thisTypeArguments.equals("<?>") && otherTypeArguments.startsWith("<? ")) || 
+		if((thisTypeArguments.equals("<?>") && otherTypeArguments.startsWith("<? ")) ||
 				(thisTypeArguments.startsWith("<? ") && otherTypeArguments.equals("<?>"))) {
 			return true;
 		}
@@ -815,6 +823,10 @@ public abstract class UMLType implements Serializable, LocationInfoProvider, Ann
 			return leafType;
 		}
 		else if(type instanceof Swc4jAstTsLitType literalType) {
+			//a template literal type has no text of its own (its toString is the identity of the node), so it is printed, i.e., `"${AssumptionName}"`
+			if(literalType.getLit() instanceof Swc4jAstTsTplLitType templateLiteralType) {
+				return extractTypeObject(TypeScriptFlattener.flatten(templateLiteralType, fileContent), PathFileUtils.getLang(filePath));
+			}
 			UMLType leafType = extractTypeObject("'" + literalType.getLit().toString() + "'", PathFileUtils.getLang(filePath));
 			return leafType;
 		}
@@ -897,6 +909,10 @@ public abstract class UMLType implements Serializable, LocationInfoProvider, Ann
 			UMLType umlType = extractTypeObject(operatorType, sourceFolder, filePath, fileContent);
 			return umlType;
 		}
+		else if(type instanceof Swc4jAstTsMappedType mappedType) {
+			//a mapped type has no name, so it is its printed text, i.e., { [P in keyof T]?: T[P] }
+			return new LeafType(TypeScriptFlattener.flatten(mappedType, fileContent), PathFileUtils.getLang(filePath));
+		}
 		//TODO this should return null, when all type kinds are supported
 		return new InferredType();
 	}
@@ -938,10 +954,25 @@ public abstract class UMLType implements Serializable, LocationInfoProvider, Ann
 	}
 
 	public static UMLType extractTypeObject(String sourceFolder, String filePath, String fileContent, IASTDeclSpecifier declSpecifier, IASTDeclarator declarator, int extraDimensions) {
+		return extractTypeObject(sourceFolder, filePath, fileContent, declSpecifier, declarator, extraDimensions, true);
+	}
+
+	//the return type of an operation declared with the declarator, which is the return type of the function a function pointer member points to,
+	//i.e., int for the operation at_set of int (*at_set)(attribute *pattr, attribute *new, enum batch_op);
+	public static UMLType extractReturnTypeObject(String sourceFolder, String filePath, String fileContent, IASTDeclSpecifier declSpecifier, IASTDeclarator declarator) {
+		return extractTypeObject(sourceFolder, filePath, fileContent, declSpecifier, declarator, 0, false);
+	}
+
+	private static UMLType extractTypeObject(String sourceFolder, String filePath, String fileContent, IASTDeclSpecifier declSpecifier, IASTDeclarator declarator, int extraDimensions, boolean functionPointer) {
 		//a type written as an argument of a function-like macro, whose text is the call of the macro, i.e., unsigned long in SYSCALL_DEFINE1(unshare, unsigned long, unshare_flags)
 		boolean expanded = inMacroCall(declSpecifier);
+		String rawType = declSpecifier.getRawSignature();
+		//the type of the variables declared with the definition of their type is the head of the definition, i.e., struct S in static struct S {...} *p = 0;
+		if((declSpecifier instanceof IASTCompositeTypeSpecifier || declSpecifier instanceof IASTEnumerationSpecifier) && rawType.contains("{")) {
+			rawType = rawType.substring(0, rawType.indexOf('{'));
+		}
 		StringBuilder type = new StringBuilder(expanded ? cleanTypeText(expandedText(declSpecifier)) :
-			cleanTypeText(withoutSpecifierMacros(CppVisitor.singleLine(declSpecifier.getRawSignature()), declSpecifier)));
+			cleanTypeText(withoutSpecifierMacros(CppVisitor.singleLine(rawType), declSpecifier)));
 		if(type.isEmpty() && declarator instanceof CASTDeclarator cDeclarator) {
 			type = new StringBuilder(cleanTypeText(cDeclarator.getName().toString()));
 		}
@@ -955,6 +986,27 @@ public abstract class UMLType implements Serializable, LocationInfoProvider, Ann
 			return null;
 		typeText = typeText.replace("::", ".");
 		LocationInfo locationInfo = cppTypeLocation(sourceFolder, filePath, declSpecifier, CodeElementType.TYPE, fileContent);
+		//a function pointer is typed by its return type, its pointer and the types of its parameters, i.e., void (*)(void) for void (*init)(void),
+		//as one name, since the type arguments of a parameter type are not type arguments of the function pointer
+		if(functionPointer && declarator instanceof IASTStandardFunctionDeclarator functionDeclarator && functionDeclarator.getNestedDeclarator() != null &&
+				!(functionDeclarator.getNestedDeclarator() instanceof IASTFunctionDeclarator) && functionDeclarator.getNestedDeclarator().getPointerOperators().length > 0) {
+			StringBuilder pointer = new StringBuilder();
+			for(IASTPointerOperator pointerOperator : functionDeclarator.getNestedDeclarator().getPointerOperators()) {
+				pointer.append(CppVisitor.singleLine(pointerOperator.getRawSignature()));
+			}
+			List<String> parameterTypes = new ArrayList<String>();
+			for(IASTParameterDeclaration parameter : functionDeclarator.getParameters()) {
+				UMLType parameterType = extractTypeObject(sourceFolder, filePath, fileContent, parameter.getDeclSpecifier(), parameter.getDeclarator(), 0);
+				parameterTypes.add(parameterType != null ? parameterType.toString() : CppVisitor.singleLine(parameter.getRawSignature()));
+			}
+			if(functionDeclarator.takesVarArgs()) {
+				parameterTypes.add("...");
+			}
+			UMLType umlType = new LeafType(typeText + " (" + pointer + ")(" + String.join(", ", parameterTypes) + ")", PathFileUtils.getLang(filePath));
+			umlType.locationInfo = locationInfo;
+			umlType.arrayDimension += extraDimensions;
+			return umlType;
+		}
 		UMLType umlType = UMLType.extractTypeObject(typeText, "<", ">", locationInfo, PathFileUtils.getLang(filePath));
 		umlType.arrayDimension += extraDimensions;
 		return umlType;

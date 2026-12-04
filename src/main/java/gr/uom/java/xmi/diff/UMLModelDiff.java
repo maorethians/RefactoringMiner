@@ -4,9 +4,11 @@ import gr.uom.java.xmi.Constants;
 import gr.uom.java.xmi.InferredType;
 import gr.uom.java.xmi.LeafType;
 import gr.uom.java.xmi.LocationInfo;
+import gr.uom.java.xmi.ModuleContainer;
 import gr.uom.java.xmi.UMLAbstractClass;
 import gr.uom.java.xmi.UMLAnnotation;
 import gr.uom.java.xmi.UMLAnonymousClass;
+import gr.uom.java.xmi.ListCompositeType;
 import gr.uom.java.xmi.UMLAttribute;
 import gr.uom.java.xmi.UMLClass;
 import gr.uom.java.xmi.UMLClassMatcher;
@@ -24,6 +26,8 @@ import gr.uom.java.xmi.UMLParameter;
 import gr.uom.java.xmi.UMLPreprocessorStatement;
 import gr.uom.java.xmi.UMLRealization;
 import gr.uom.java.xmi.UMLType;
+import gr.uom.java.xmi.UMLTypeAlias;
+import gr.uom.java.xmi.UMLTypeDeclaration;
 import gr.uom.java.xmi.UMLTypeParameter;
 import gr.uom.java.xmi.VariableDeclarationContainer;
 import gr.uom.java.xmi.LocationInfo.CodeElementType;
@@ -55,9 +59,9 @@ import gr.uom.java.xmi.decomposition.replacement.VariableReplacementWithMethodIn
 import gr.uom.java.xmi.decomposition.replacement.VariableReplacementWithMethodInvocation.Direction;
 import gr.uom.java.xmi.diff.MoveCodeRefactoring.Type;
 
-import static gr.uom.java.xmi.diff.UMLClassBaseDiff.BUILDER_STATEMENT_RATIO_THRESHOLD;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
@@ -73,10 +77,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -155,6 +161,8 @@ public class UMLModelDiff {
 	}
 
 	public void addUnchangedFiles(Map<String, String> fileContents, boolean astDiff) {
+		parentClassByName.clear();
+		childClassByName.clear();
 		Set<String> repositoryDirectories = GitHistoryRefactoringMinerImpl.populateDirectories(fileContents);
 		UMLModel newModel = new UMLModelASTReader(fileContents, repositoryDirectories, astDiff).getUmlModel();
 		for(UMLClass umlClass : newModel.getClassList()) {
@@ -210,6 +218,44 @@ public class UMLModelDiff {
 		return refactorings;
 	}
 
+	//the classes found by name, computed once per name since the class lists change only in addUnchangedFiles (read by the parallel candidate mappers)
+	private final Map<String, Optional<UMLAbstractClass>> parentClassByName = new ConcurrentHashMap<>();
+	private final Map<String, Optional<UMLAbstractClass>> childClassByName = new ConcurrentHashMap<>();
+
+	//the names of the type aliases of the classes, i.e., type Kind = 'a' | 'b' in a TypeScript module or typealias Handler = (Event) -> Unit in a Kotlin file
+	private volatile Set<String> parentTypeAliasNames;
+	private volatile Set<String> childTypeAliasNames;
+
+	public boolean isTypeAliasInParentModel(String name) {
+		if(parentTypeAliasNames == null) {
+			parentTypeAliasNames = typeAliasNames(parentModel);
+		}
+		return parentTypeAliasNames.contains(name);
+	}
+
+	public boolean isTypeAliasInChildModel(String name) {
+		if(childTypeAliasNames == null) {
+			childTypeAliasNames = typeAliasNames(childModel);
+		}
+		return childTypeAliasNames.contains(name);
+	}
+
+	private static Set<String> typeAliasNames(UMLModel model) {
+		Set<String> names = new HashSet<>();
+		for(UMLClass umlClass : model.getClassList()) {
+			for(UMLTypeAlias typeAlias : umlClass.getTypeAliasList()) {
+				names.add(typeAlias.getNonQualifiedName());
+			}
+			//the type aliases declared in the operations, like the classes declared in them (see findNestedClass)
+			for(UMLOperation operation : umlClass.getOperations()) {
+				for(UMLTypeAlias typeAlias : operation.getTypeAliases()) {
+					names.add(typeAlias.getNonQualifiedName());
+				}
+			}
+		}
+		return names;
+	}
+
 	public UMLAbstractClass findClassInParentModel(String sourceFolder, String className) {
 		for(UMLClass umlClass : parentModel.getClassList()) {
 			if(umlClass.getName().equals(className) && umlClass.getSourceFolder().equals(sourceFolder)) {
@@ -225,17 +271,7 @@ public class UMLModelDiff {
 	}
 
 	public UMLAbstractClass findClassInParentModel(String className) {
-		for(UMLClass umlClass : parentModel.getClassList()) {
-			if(umlClass.getName().equals(className) || umlClass.getName().equals(className + ".__module__")) {
-				return umlClass;
-			}
-		}
-		for(UMLClass umlClass : parentModel.getClassList()) {
-			if(umlClass.getName().endsWith("." + className)) {
-				return umlClass;
-			}
-		}
-		return null;
+		return parentClassByName.computeIfAbsent(className, name -> Optional.ofNullable(findClassInModel(parentModel, name))).orElse(null);
 	}
 
 	public UMLAbstractClass findClassInChildModel(String sourceFolder, String className) {
@@ -253,17 +289,67 @@ public class UMLModelDiff {
 	}
 
 	public UMLAbstractClass findClassInChildModel(String className) {
-		for(UMLClass umlClass : childModel.getClassList()) {
+		return childClassByName.computeIfAbsent(className, name -> Optional.ofNullable(findClassInModel(childModel, name))).orElse(null);
+	}
+
+	private static UMLAbstractClass findClassInModel(UMLModel model, String className) {
+		for(UMLClass umlClass : model.getClassList()) {
 			if(umlClass.getName().equals(className) || umlClass.getName().equals(className + ".__module__")) {
 				return umlClass;
 			}
 		}
-		for(UMLClass umlClass : childModel.getClassList()) {
+		for(UMLClass umlClass : model.getClassList()) {
 			if(umlClass.getName().endsWith("." + className)) {
 				return umlClass;
 			}
 		}
+		for(UMLClass umlClass : model.getClassList()) {
+			UMLAbstractClass nestedClass = findNestedClass(umlClass, className);
+			if(nestedClass != null) {
+				return nestedClass;
+			}
+		}
 		return null;
+	}
+
+	//the classes nested in operations and the anonymous classes, at any depth (e.g., an object literal declared in a method of an object literal)
+	private static UMLAbstractClass findNestedClass(UMLAbstractClass umlClass, String className) {
+		for(UMLOperation operation : umlClass.getOperations()) {
+			for(UMLClass nestedClass : operation.getNestedClasses()) {
+				UMLAbstractClass found = matchOrFindNestedClass(nestedClass, className);
+				if(found != null) {
+					return found;
+				}
+			}
+			for(UMLAnonymousClass anonymousClass : operation.getAnonymousClassList()) {
+				UMLAbstractClass found = matchOrFindNestedClass(anonymousClass, className);
+				if(found != null) {
+					return found;
+				}
+			}
+		}
+		for(UMLAttribute attribute : umlClass.getAttributes()) {
+			for(UMLAnonymousClass anonymousClass : attribute.getAnonymousClassList()) {
+				UMLAbstractClass found = matchOrFindNestedClass(anonymousClass, className);
+				if(found != null) {
+					return found;
+				}
+			}
+		}
+		for(UMLAnonymousClass anonymousClass : umlClass.getAnonymousClassList()) {
+			UMLAbstractClass found = matchOrFindNestedClass(anonymousClass, className);
+			if(found != null) {
+				return found;
+			}
+		}
+		return null;
+	}
+
+	private static UMLAbstractClass matchOrFindNestedClass(UMLAbstractClass umlClass, String className) {
+		if(umlClass.getName().equals(className) || umlClass.getName().endsWith("." + className)) {
+			return umlClass;
+		}
+		return findNestedClass(umlClass, className);
 	}
 
 	private Set<AbstractCodeFragment> findFieldAccesses(UMLAttribute attribute, UMLModel umlModel) {
@@ -386,6 +472,25 @@ public class UMLModelDiff {
 		this.classDiffsWithProcessedOperations.add(classDiff);
 	}
 
+	//the classes declared as type aliases with the same name in the same file, or the reverse, i.e., interface Account extends User {} -> type Account = User
+	private List<UMLClassTypeAliasDiff> classTypeAliasDiffList = new ArrayList<>();
+	//the type aliases that stay in their namespace, while their file is renamed or moved, i.e., a Kotlin type alias in a file renamed in the same package
+	private List<UMLTypeAliasDiff> typeAliasDiffList = new ArrayList<>();
+	//the added type aliases not paired with a removed type alias or class, which may be extracted from the types they replace
+	private List<UMLTypeAlias> unpairedAddedTypeAliases = new ArrayList<>();
+
+	public void addUMLClassTypeAliasDiff(UMLClassTypeAliasDiff classTypeAliasDiff) {
+		this.classTypeAliasDiffList.add(classTypeAliasDiff);
+	}
+
+	public List<UMLClassTypeAliasDiff> getClassTypeAliasDiffList() {
+		return classTypeAliasDiffList;
+	}
+
+	public List<UMLTypeAliasDiff> getTypeAliasDiffList() {
+		return typeAliasDiffList;
+	}
+
 	public void addUMLClassDiff(UMLClassDiff classDiff) {
 		this.commonClassDiffList.add(classDiff);
 		removedClasses.addAll(classDiff.getRemovedNestedClasses());
@@ -414,6 +519,10 @@ public class UMLModelDiff {
 
 	public List<UMLClassRenameDiff> getClassRenameDiffList() {
 		return classRenameDiffList;
+	}
+
+	public List<UMLClassMergeDiff> getClassMergeDiffList() {
+		return classMergeDiffList;
 	}
 
 	public List<UMLAttributeDiff> getMovedAttributeDiffList() {
@@ -531,33 +640,121 @@ public class UMLModelDiff {
 	}
 
 	private UMLClassBaseDiff getUMLClassDiffWithAttribute(Replacement pattern) {
+		List<UMLClassBaseDiff> diffs = getUMLClassDiffsWithAttribute(pattern);
+		return diffs.isEmpty() ? null : diffs.get(0);
+	}
+
+	//the class diffs whose original class has the attribute before the rename and whose next class has the attribute after it
+	private List<UMLClassBaseDiff> getUMLClassDiffsWithAttribute(Replacement pattern) {
 		String before = new String(pattern.getBefore());
 		String after = new String(pattern.getAfter());
 		if(before.contains(".") && after.contains(".")) {
 			before = before.substring(before.lastIndexOf(".") + 1, before.length());
 			after = after.substring(after.lastIndexOf(".") + 1, after.length());
 		}
-		for(UMLClassDiff classDiff : commonClassDiffList) {
-			if(classDiff.findAttributeInOriginalClass(before) != null &&
-					classDiff.findAttributeInNextClass(after) != null)
-				return classDiff;
+		List<UMLClassBaseDiff> diffs = new ArrayList<>();
+		for(List<? extends UMLClassBaseDiff> list : List.of(commonClassDiffList, classMoveDiffList, innerClassMoveDiffList, classRenameDiffList)) {
+			for(UMLClassBaseDiff classDiff : list) {
+				if(classDiff.findAttributeInOriginalClass(before) != null && classDiff.findAttributeInNextClass(after) != null)
+					diffs.add(classDiff);
+			}
 		}
-		for(UMLClassMoveDiff classDiff : classMoveDiffList) {
-			if(classDiff.findAttributeInOriginalClass(before) != null &&
-					classDiff.findAttributeInNextClass(after) != null)
-				return classDiff;
+		return diffs;
+	}
+
+	//the evidence of an attribute rename by the class diff it was found for, when several class diffs have both attributes, i.e., use_mmap -> load_mode
+	//in common_params and in cmd_params of llama.cpp e6dd0e29, where params.use_mmap with params : cmd_params is evidence for cmd_params only,
+	//while the first class diff also gets the evidence that cannot be attributed to one of them, like when it was the only class diff with the evidence
+	private static Map<UMLClassBaseDiff, Set<CandidateAttributeRefactoring>> attributeRenameEvidence(List<UMLClassBaseDiff> diffs, Set<CandidateAttributeRefactoring> candidates) {
+		Map<UMLClassBaseDiff, Set<CandidateAttributeRefactoring>> evidence = new LinkedHashMap<>();
+		if(diffs.size() <= 1) {
+			evidence.put(diffs.isEmpty() ? null : diffs.get(0), candidates);
+			return evidence;
 		}
-		for(UMLClassMoveDiff classDiff : innerClassMoveDiffList) {
-			if(classDiff.findAttributeInOriginalClass(before) != null &&
-					classDiff.findAttributeInNextClass(after) != null)
-				return classDiff;
+		for(UMLClassBaseDiff diff : diffs) {
+			evidence.put(diff, new LinkedHashSet<>());
 		}
-		for(UMLClassRenameDiff classDiff : classRenameDiffList) {
-			if(classDiff.findAttributeInOriginalClass(before) != null &&
-					classDiff.findAttributeInNextClass(after) != null)
-				return classDiff;
+		for(CandidateAttributeRefactoring candidate : candidates) {
+			UMLClassBaseDiff diff = evidenceClassDiff(candidate, diffs);
+			evidence.get(diff != null ? diff : diffs.get(0)).add(candidate);
 		}
-		return null;
+		evidence.values().removeIf(Set::isEmpty);
+		return evidence;
+	}
+
+	//a merged attribute with evidence of a rename to another attribute of the same class, i.e., fifoScheduled -> barrierWait in if(!state->fifoScheduled) -> if(state->barrierSet && state->barrierWait)
+	//and fifoScheduled = false; -> waitingOnPresentation = false; of SSurfaceState in Hyprland 6484f437, where only surfaceLocked became barrierWait
+	private boolean renamedToOtherAttribute(MergeVariableReplacement merge, UMLClassBaseDiff diff) {
+		for(Replacement pattern : renameMap.keySet()) {
+			String before = pattern.getBefore();
+			String after = pattern.getAfter();
+			if(before.contains(".") && after.contains(".")) {
+				before = before.substring(before.lastIndexOf(".") + 1);
+				after = after.substring(after.lastIndexOf(".") + 1);
+			}
+			if(merge.getMergedVariables().contains(before) && !after.equals(merge.getAfter()) && getUMLClassDiffsWithAttribute(pattern).contains(diff)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//the class diff of the class the attribute access belongs to: the declared type of the accessed object, i.e., cmd_params for params.use_mmap
+	//with the parameter const cmd_params & params, or else the class of the operation accessing its own attribute, i.e., LeakSentry for refWatcher in a method of LeakSentry
+	private static UMLClassBaseDiff evidenceClassDiff(CandidateAttributeRefactoring candidate, List<UMLClassBaseDiff> diffs) {
+		if(candidate.getOriginalVariableDeclaration() != null || candidate.getRenamedVariableDeclaration() != null) {
+			return null;
+		}
+		return evidenceClassDiff(candidate.getOperationBefore(), candidate.getOriginalVariableName(), candidate.getReferences(), diffs);
+	}
+
+	private static UMLClassBaseDiff evidenceClassDiff(VariableDeclarationContainer operation, String name, Set<AbstractCodeMapping> references, List<UMLClassBaseDiff> diffs) {
+		if(operation == null) {
+			return null;
+		}
+		Set<String> qualifiers = new LinkedHashSet<>();
+		if(name.contains(".")) {
+			qualifiers.add(name.substring(0, name.lastIndexOf('.')));
+			name = name.substring(name.lastIndexOf('.') + 1);
+		}
+		else {
+			//the objects accessed in the references, i.e., params in params.use_mmap = false; or in params->use_mmap
+			Pattern access = Pattern.compile("(?<![\\w.>])([A-Za-z_][A-Za-z0-9_]*)\\s*(?:\\.|->)\\s*" + Pattern.quote(name) + "\\b");
+			for(AbstractCodeMapping reference : references) {
+				Matcher matcher = access.matcher(reference.getFragment1().getString());
+				while(matcher.find()) {
+					qualifiers.add(matcher.group(1));
+				}
+			}
+		}
+		qualifiers.remove("this");
+		qualifiers.remove("self");
+		if(qualifiers.isEmpty()) {
+			for(UMLClassBaseDiff diff : diffs) {
+				if(diff.getOriginalClassName().equals(operation.getClassName())) {
+					return diff;
+				}
+			}
+			return null;
+		}
+		UMLClassBaseDiff attributed = null;
+		for(String qualifier : qualifiers) {
+			VariableDeclaration declaration = operation.getVariableDeclaration(qualifier);
+			//the class of the type without its qualifiers, references and pointers, i.e., cmd_params for const cmd_params& or struct llama_model_params *,
+			//or the class accessed by its name, i.e., LeakSentry in LeakSentry.refWatcher
+			String type = declaration == null ? qualifier : declaration.getType() == null ? "" :
+				declaration.getType().getClassType().replaceAll("\\b(const|volatile|struct|class|enum|union)\\b", "").replaceAll("[&*\\s]", "");
+			String typeName = type.contains(".") ? type.substring(type.lastIndexOf('.') + 1) : type;
+			for(UMLClassBaseDiff diff : diffs) {
+				if(diff.getOriginalClass().getNonQualifiedName().equals(typeName)) {
+					if(attributed != null && attributed != diff) {
+						return null;
+					}
+					attributed = diff;
+				}
+			}
+		}
+		return attributed;
 	}
 
 	//the removed attribute overrides a superclass member that was removed without being renamed to the added attribute,
@@ -855,7 +1052,10 @@ public class UMLModelDiff {
 		if(removedClasses.size() <= addedClasses.size()) {
 			for(Iterator<UMLClass> removedClassIterator = removedClasses.iterator(); removedClassIterator.hasNext();) {
 				UMLClass removedClass = removedClassIterator.next();
-				TreeSet<UMLClassMoveDiff> diffSet = new TreeSet<UMLClassMoveDiff>(new ClassMoveComparator(prevalentPattern()));
+				ClassMoveComparator comparator = new ClassMoveComparator(prevalentPattern());
+				TreeSet<UMLClassMoveDiff> diffSet = new TreeSet<UMLClassMoveDiff>(comparator);
+				//the tree set keeps only the first of the candidates the comparator ties
+				List<UMLClassMoveDiff> candidates = new ArrayList<UMLClassMoveDiff>();
 				for(Iterator<UMLClass> addedClassIterator = addedClasses.iterator(); addedClassIterator.hasNext();) {
 					UMLClass addedClass = addedClassIterator.next();
 					String removedClassSourceFile = removedClass.getSourceFile();
@@ -879,6 +1079,7 @@ public class UMLModelDiff {
 						if(!conflictingMoveOfTopLevelClass(removedClass, addedClass)) {
 							UMLClassMoveDiff classMoveDiff = new UMLClassMoveDiff(removedClass, addedClass, this, matchResult);
 							diffSet.add(classMoveDiff);
+							candidates.add(classMoveDiff);
 						}
 						else {
 							UMLClassMoveDiff classMoveDiff = new UMLClassMoveDiff(removedClass, addedClass, this, matchResult);
@@ -888,7 +1089,7 @@ public class UMLModelDiff {
 					}
 				}
 				if(!diffSet.isEmpty()) {
-					UMLClassMoveDiff minClassMoveDiff = diffSet.first();
+					UMLClassMoveDiff minClassMoveDiff = tiedCandidateInFileOfMatchingClasses(diffSet.first(), candidates, comparator);
 					TreeSet<UMLClassRenameDiff> renameDiffSet = new TreeSet<>();
 					if(matcher instanceof UMLClassMatcher.RelaxedMove) {
 						renameDiffSet = findRenameMatchesForRemovedClass(removedClass, new UMLClassMatcher.RelaxedRename());
@@ -1004,6 +1205,46 @@ public class UMLModelDiff {
 		this.classMoveDiffList.removeAll(innerClassMoveDiffList);
 	}
 
+	//among the candidates tied with the first one, the one in the file where the other classes of the file of the removed class are renamed to, i.e., the module of
+	//update-bar-renderer.jsx and its MESSAGE move to editing-footer.jsx, where its class UpdateBarRenderer becomes EditingFooter, not to deleting-footer.jsx,
+	//which declares the same constants (compass 84110392)
+	private UMLClassMoveDiff tiedCandidateInFileOfMatchingClasses(UMLClassMoveDiff first, List<UMLClassMoveDiff> candidates, ClassMoveComparator comparator) throws RefactoringMinerTimedOutException {
+		List<UMLClassMoveDiff> tied = new ArrayList<UMLClassMoveDiff>();
+		for(UMLClassMoveDiff candidate : candidates) {
+			if(!candidate.equals(first) && comparator.compare(first, candidate) == 0) {
+				tied.add(candidate);
+			}
+		}
+		if(tied.isEmpty()) {
+			return first;
+		}
+		tied.add(0, first);
+		//the files the other removed classes of the file are renamed to
+		UMLClass removedClass = first.getOriginalClass();
+		Map<String, Integer> renamedClassesPerFile = new LinkedHashMap<String, Integer>();
+		for(UMLClass otherRemovedClass : new ArrayList<UMLClass>(removedClasses)) {
+			if(!otherRemovedClass.equals(removedClass) && otherRemovedClass.getSourceFile().equals(removedClass.getSourceFile()) && !otherRemovedClass.isModule()) {
+				TreeSet<UMLClassRenameDiff> renameDiffSet = findRenameMatchesForRemovedClass(otherRemovedClass, new UMLClassMatcher.Rename());
+				if(!renameDiffSet.isEmpty()) {
+					renamedClassesPerFile.merge(renameDiffSet.first().getRenamedClass().getSourceFile(), 1, Integer::sum);
+				}
+			}
+		}
+		UMLClassMoveDiff best = null;
+		int max = 0;
+		for(UMLClassMoveDiff candidate : tied) {
+			int renamedClasses = renamedClassesPerFile.getOrDefault(candidate.getMovedClass().getSourceFile(), 0);
+			if(renamedClasses > max) {
+				best = candidate;
+				max = renamedClasses;
+			}
+			else if(renamedClasses == max) {
+				best = null;
+			}
+		}
+		return best != null ? best : first;
+	}
+
 	private boolean existingInnerClassMove(UMLClass removedClass, UMLClass addedClass) {
 		if(removedClass.getNonQualifiedName().equals(addedClass.getNonQualifiedName()) && removedClass.isHeader() == addedClass.isHeader()) {
 			for(UMLClassMoveDiff diff : classMoveDiffList) {
@@ -1018,8 +1259,40 @@ public class UMLModelDiff {
 					}
 				}
 			}
+			if(removedClass.isModule() && addedClass.isModule() && typeAliasMovedBetween(removedClass, addedClass)) {
+				return true;
+			}
 		}
 		return false;
+	}
+
+	//a type alias of the removed module declared only by the added module, like the classes moved between the modules,
+	//i.e., export type RunStatus = ... moved from the deleted contract.ts to index.ts (NikolAI pull request 128)
+	private boolean typeAliasMovedBetween(UMLClass removedClass, UMLClass addedClass) {
+		for(UMLTypeAlias typeAlias : removedClass.getTypeAliasList()) {
+			String name = typeAlias.getNonQualifiedName();
+			if(declaresTypeAlias(removedClasses, name) == removedClass && declaresTypeAlias(addedClasses, name) == addedClass) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//the only class declaring a type alias with the given name, or null when none or several do
+	private static UMLClass declaresTypeAlias(List<UMLClass> classes, String name) {
+		UMLClass declaringClass = null;
+		for(UMLClass umlClass : classes) {
+			for(UMLTypeAlias typeAlias : umlClass.getTypeAliasList()) {
+				if(typeAlias.getNonQualifiedName().equals(name)) {
+					if(declaringClass != null) {
+						return null;
+					}
+					declaringClass = umlClass;
+					break;
+				}
+			}
+		}
+		return declaringClass;
 	}
 
 	private boolean conflictingMoveOfTopLevelClass(UMLClass removedClass, UMLClass addedClass) {
@@ -1252,6 +1525,80 @@ public class UMLModelDiff {
 		this.classMoveDiffList.removeAll(innerClassMoveDiffList);
 	}
 
+	//the members of a type alias are its structure, so a type alias sharing its member names equally with two added type aliases of the same size has no counterpart among them,
+	//i.e., type Action = { type: 'connected'; connectionInfo: ConnectionInfo } | { type: 'disconnected' } of home.tsx shares type and connectionInfo with both
+	//SaveConnectionInfoAction = { type: ActionTypes.SaveConnectionInfo; connectionInfo: ConnectionInfo } and
+	//ConnectionAttemptStartAction = { type: ActionTypes.ConnectionAttemptStart; connectionInfo: ConnectionInfo } of connections-store-redux.ts (compass 00209272)
+	private boolean ambiguousTypeAliasMatch(TreeSet<UMLClassRenameDiff> diffSet) {
+		if(diffSet.isEmpty()) {
+			return false;
+		}
+		UMLClass originalClass = diffSet.first().getOriginalClass();
+		UMLClass renamedClass = diffSet.first().getRenamedClass();
+		if(!originalClass.isTypeAlias() || !renamedClass.isTypeAlias()) {
+			return false;
+		}
+		Set<String> commonNames = commonAttributeNames(originalClass, renamedClass);
+		if(commonNames.isEmpty()) {
+			return false;
+		}
+		for(UMLClass addedClass : addedClasses) {
+			if(addedClass != renamedClass && addedClass.isTypeAlias() && addedClass.getAttributes().size() == renamedClass.getAttributes().size() &&
+					commonAttributeNames(originalClass, addedClass).equals(commonNames)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//the names of the attributes of the second class declared also by the first class
+	private static Set<String> commonAttributeNames(UMLClass class1, UMLClass class2) {
+		Set<String> names1 = new HashSet<String>();
+		for(UMLAttribute attribute : class1.getAttributes()) {
+			names1.add(attribute.getName());
+		}
+		Set<String> commonNames = new HashSet<String>();
+		for(UMLAttribute attribute : class2.getAttributes()) {
+			if(names1.contains(attribute.getName())) {
+				commonNames.add(attribute.getName());
+			}
+		}
+		return commonNames;
+	}
+
+	//a union type alias split into the types of its members: the added type aliases matching uniquely one member each, i.e., the member
+	//{ type: 'oidc-attempt-connect-notify-device-auth'; connectionInfo; verificationUrl; userCode } of Action in connections-store.tsx became
+	//OidcNotifyDeviceAuthAction = { type; connectionId; verificationUrl; userCode } of connections-store-redux.ts, while ConnectionAttemptStartAction = { type; connectionInfo }
+	//matches the members of 'attempt-connect', 'connection-attempt-succeeded' and others equally (compass 00209272)
+	private TreeSet<UMLClassRenameDiff> unionMemberSplit(UMLClass removedClass, TreeSet<UMLClassRenameDiff> diffSet) {
+		TreeSet<UMLClassRenameDiff> split = new TreeSet<>();
+		if(!removedClass.isTypeAlias() || removedClass.getAttributes().stream().noneMatch(attribute -> attribute.getUnionMember() >= 0)) {
+			return split;
+		}
+		//the added type aliases each member is the unique best counterpart of
+		Map<Integer, Set<UMLClass>> typesPerMember = new LinkedHashMap<>();
+		for(UMLClass addedClass : addedClasses) {
+			if(addedClass.isTypeAlias()) {
+				Set<UMLAttribute> memberAttributes = UMLClassRenameDiff.pairableUnionAttributes(removedClass, addedClass);
+				if(memberAttributes != null && !memberAttributes.isEmpty()) {
+					typesPerMember.computeIfAbsent(memberAttributes.iterator().next().getUnionMember(), k -> new LinkedHashSet<>()).add(addedClass);
+				}
+			}
+		}
+		//a member that is the unique best counterpart of several types has no counterpart among them,
+		//i.e., the member { type: 'connected'; connectionInfo } of Action in home.tsx for both SaveConnectionInfoAction and ConnectionAttemptStartAction
+		for(UMLClassRenameDiff renameDiff : diffSet) {
+			if(renameDiff.getOriginalClass().equals(removedClass)) {
+				for(Set<UMLClass> types : typesPerMember.values()) {
+					if(types.size() == 1 && types.contains(renameDiff.getRenamedClass())) {
+						split.add(renameDiff);
+					}
+				}
+			}
+		}
+		return split;
+	}
+
 	private void removedClassesInOuterLoop(UMLClassMatcher matcher) throws RefactoringMinerTimedOutException {
 		Set<UMLClass> mergedClassesToBeRemoved = new HashSet<UMLClass>();
 		for(Iterator<UMLClass> removedClassIterator = removedClasses.iterator(); removedClassIterator.hasNext();) {
@@ -1292,7 +1639,18 @@ public class UMLModelDiff {
 					if(!containsOriginalClass(consistentUnion, removedClass)) {
 						consistentUnion = new TreeSet<>();
 					}
-					if(sameRenamedClass(consistentUnion) && !inheritanceRelationshipBetweenMergedClasses(consistentUnion) && !partialModel()) {
+					TreeSet<UMLClassRenameDiff> memberSplit = unionMemberSplit(removedClass, diffSet);
+					if(!memberSplit.isEmpty() && !partialModel()) {
+						UMLClassSplitDiff splitDiff = new UMLClassSplitDiff(memberSplit);
+						classSplitDiffList.add(splitDiff);
+						for(UMLClassRenameDiff renameDiff : memberSplit) {
+							addedClasses.remove(renameDiff.getRenamedClass());
+						}
+						mergedClassesToBeRemoved.add(removedClass);
+						removedClassIterator.remove();
+						splitFound = true;
+					}
+					else if(sameRenamedClass(consistentUnion) && !inheritanceRelationshipBetweenMergedClasses(consistentUnion) && !partialModel()) {
 						UMLClassMergeDiff mergeDiff = new UMLClassMergeDiff(consistentUnion);
 						classMergeDiffList.add(mergeDiff);
 						for(UMLClassRenameDiff renameDiff : consistentUnion) {
@@ -1323,7 +1681,7 @@ public class UMLModelDiff {
 						conflictFound = true;
 					}
 				}
-				if(!mergeFound && !splitFound && !conflictFound) {
+				if(!mergeFound && !splitFound && !conflictFound && !ambiguousTypeAliasMatch(diffSet)) {
 					if(!renameDiffSet.isEmpty() && !(renameDiffSet.first().getOriginalClass().equals(minClassRenameDiff.getOriginalClass()) &&
 							renameDiffSet.first().getRenamedClass().equals(minClassRenameDiff.getRenamedClass()))) {
 						UMLClassRenameDiff minClassRenameDiff2 = renameDiffSet.first();
@@ -1399,7 +1757,7 @@ public class UMLModelDiff {
 						conflictFound = true;
 					}
 				}
-				if(!mergeFound && !splitFound && !conflictFound) {
+				if(!mergeFound && !splitFound && !conflictFound && !ambiguousTypeAliasMatch(diffSet)) {
 					if(!renameDiffSet.isEmpty() && !(renameDiffSet.first().getOriginalClass().equals(minClassRenameDiff.getOriginalClass()) &&
 							renameDiffSet.first().getRenamedClass().equals(minClassRenameDiff.getRenamedClass()))) {
 						UMLClassRenameDiff minClassRenameDiff2 = renameDiffSet.first();
@@ -1455,7 +1813,7 @@ public class UMLModelDiff {
 					}
 				}
 			}
-			if(matchResult.isMatch() || matchingMovedInnerClasses > 0) {
+			if((matchResult.isMatch() || matchingMovedInnerClasses > 0) && !onlyRetypedTypeAliasMembers(removedClass, addedClass)) {
 				if(!conflictingMoveOfTopLevelClass(removedClass, addedClass) && !innerClassWithTheSameName(removedClass, addedClass)) {
 					UMLClassRenameDiff classRenameDiff = new UMLClassRenameDiff(removedClass, addedClass, this, matchResult);
 					boolean renamedTypeScriptModule = PathFileUtils.isTypeScriptFile(classRenameDiff.getOriginalClass().getSourceFile()) && classRenameDiff.getOriginalClass().isModule() && !classRenameDiff.getOriginalClass().getPackageName().equals(classRenameDiff.getRenamedClass().getPackageName());
@@ -1481,8 +1839,12 @@ public class UMLModelDiff {
 			for(UMLClassDiff classDiff : commonClassDiffList) {
 				UMLType superType2 = classDiff.getNewSuperclass();
 				boolean sameSuperType = superType1 != null && superType2 != null && superType1.equalClassType(superType2);
-				if(!sameSuperType && !classDiff.getOriginalClass().isModule() && !classDiff.getNextClass().isModule() &&
-						(classDiff.getAddedOperations().size() >= classDiff.getOperationBodyMapperList().size() || betterMatchThanCounterpart(removedClass, classDiff.getNextClass(), classDiff.getOriginalClass(), matcher))) {
+				//an unchanged class was neither renamed nor split, i.e., the type alias AtlasSignInCancelAction = { type: AtlasSignInActions.Cancel } of compass 63036d30,
+				//and a class without added members received none of the removed class, i.e., the type alias ConnectedConnectionTreeItem of tree-data.ts,
+				//whose only change is the type of connectionStatus, was not split from the removed type Action of connections-store.tsx (compass 00209272)
+				boolean addedMembers = !classDiff.getAddedOperations().isEmpty() || !classDiff.getAddedAttributes().isEmpty();
+				if(!sameSuperType && !classDiff.getOriginalClass().isModule() && !classDiff.getNextClass().isModule() && !classDiff.isEmpty() &&
+						((addedMembers && classDiff.getAddedOperations().size() >= classDiff.getOperationBodyMapperList().size()) || betterMatchThanCounterpart(removedClass, classDiff.getNextClass(), classDiff.getOriginalClass(), matcher))) {
 					if(matcher instanceof UMLClassMatcher.RelaxedRename) {
 						Pair<UMLClass, UMLClass> pair = Pair.of(removedClass, classDiff.getNextClass());
 						if(processedClassPairs.contains(pair)) {
@@ -1519,6 +1881,28 @@ public class UMLModelDiff {
 		return classMatch.isMatch() && classMatch.getMatchedOperations() + classMatch.getMatchedAttributes() > counterpartMatch.getMatchedOperations() + counterpartMatch.getMatchedAttributes();
 	}
 
+	//the members of a type alias are its structure, so two type aliases whose members with the same name all have different types share only member names,
+	//i.e., type: 'update-namespace' and namespace: Namespace of type Action in home.tsx, and type: WorkspacesActions.FetchCollectionTabInfo and namespace: string
+	//of the new type FetchCollectionInfoAction in workspaces.ts, or type: 'enable-editing-connection-string' of the removed type Action in connection-string-input.tsx
+	//and type: 'update-connection-string' of the new interface UpdateConnectionStringAction in use-connect-form.ts (compass 199d4255)
+	private static boolean onlyRetypedTypeAliasMembers(UMLClass typeAlias1, UMLClass typeAlias2) {
+		if(!(typeAlias1.isTypeAlias() || typeAlias2.isTypeAlias()) || !(typeAlias1.isTypeAlias() || typeAlias1.isInterface()) || !(typeAlias2.isTypeAlias() || typeAlias2.isInterface())) {
+			return false;
+		}
+		boolean sameName = false;
+		for(UMLAttribute attribute1 : typeAlias1.getAttributes()) {
+			for(UMLAttribute attribute2 : typeAlias2.getAttributes()) {
+				if(attribute1.getName().equals(attribute2.getName())) {
+					if(attribute1.getType().equals(attribute2.getType())) {
+						return false;
+					}
+					sameName = true;
+				}
+			}
+		}
+		return sameName;
+	}
+
 	private TreeSet<UMLClassRenameDiff> findRenameMatchesForAddedClass(UMLClass addedClass, UMLClassMatcher matcher) {
 		TreeSet<UMLClassRenameDiff> diffSet = new TreeSet<UMLClassRenameDiff>(new ClassRenameComparator());
 		for(Iterator<UMLClass> removedClassIterator = removedClasses.iterator(); removedClassIterator.hasNext();) {
@@ -1545,7 +1929,7 @@ public class UMLModelDiff {
 					}
 				}
 			}
-			if(matchResult.isMatch() || matchingMovedInnerClasses > 0) {
+			if((matchResult.isMatch() || matchingMovedInnerClasses > 0) && !onlyRetypedTypeAliasMembers(removedClass, addedClass)) {
 				if(!conflictingMoveOfTopLevelClass(removedClass, addedClass) && !innerClassWithTheSameName(removedClass, addedClass)) {
 					UMLClassRenameDiff classRenameDiff = new UMLClassRenameDiff(removedClass, addedClass, this, matchResult);
 					boolean renamedTypeScriptModule = PathFileUtils.isTypeScriptFile(classRenameDiff.getOriginalClass().getSourceFile()) && classRenameDiff.getOriginalClass().isModule() && !classRenameDiff.getOriginalClass().getPackageName().equals(classRenameDiff.getRenamedClass().getPackageName());
@@ -1562,8 +1946,11 @@ public class UMLModelDiff {
 			for(UMLClassDiff classDiff : commonClassDiffList) {
 				UMLType superType1 = classDiff.getOldSuperclass();
 				boolean sameSuperType = superType1 != null && superType2 != null && superType1.equalClassType(superType2);
-				if(!sameSuperType && !classDiff.getOriginalClass().isModule() && !classDiff.getNextClass().isModule() &&
-						(classDiff.getRemovedOperations().size() > classDiff.getOperationBodyMapperList().size() || betterMatchThanCounterpart(addedClass, classDiff.getOriginalClass(), classDiff.getNextClass(), matcher))) {
+				//an unchanged class was neither renamed nor split, i.e., the type alias AtlasSignInCancelAction = { type: AtlasSignInActions.Cancel } of compass 63036d30
+				//a class extending the added class had the added class extracted as its parent, i.e., interface Database extends DatabaseProps of compass 63036d30
+				if(!sameSuperType && !classDiff.getOriginalClass().isModule() && !classDiff.getNextClass().isModule() && !classDiff.isEmpty() && !classDiff.getNextClass().isSubTypeOf(addedClass) &&
+						(classDiff.getRemovedOperations().size() > classDiff.getOperationBodyMapperList().size() ||
+								(betterMatchThanCounterpart(addedClass, classDiff.getOriginalClass(), classDiff.getNextClass(), matcher) && !onlyRetypedTypeAliasMembers(classDiff.getOriginalClass(), addedClass)))) {
 					if(matcher instanceof UMLClassMatcher.RelaxedRename) {
 						Pair<UMLClass, UMLClass> pair = Pair.of(classDiff.getOriginalClass(), addedClass);
 						if(processedClassPairs.contains(pair)) {
@@ -2103,6 +2490,7 @@ public class UMLModelDiff {
 	private List<MoveAttributeRefactoring> checkForAttributeMoves(List<UMLAttribute> addedAttributes, List<UMLAttribute> removedAttributes,
 			Map<Replacement, Set<CandidateAttributeRefactoring>> renameMap, Set<Refactoring> pastRefactorings) throws RefactoringMinerTimedOutException {
 		List<MoveAttributeRefactoring> refactorings = new ArrayList<MoveAttributeRefactoring>();
+		List<List<MoveAttributeRefactoring>> ambiguousCandidates = new ArrayList<>();
 		if(addedAttributes.size() <= removedAttributes.size()) {
 			for(UMLAttribute addedAttribute : addedAttributes) {
 				List<MoveAttributeRefactoring> candidates = new ArrayList<MoveAttributeRefactoring>();
@@ -2125,7 +2513,9 @@ public class UMLModelDiff {
 						candidates.add(candidate);
 					}
 				}
-				processCandidates(candidates, refactorings, pastRefactorings);
+				if(!processCandidates(candidates, refactorings, pastRefactorings)) {
+					ambiguousCandidates.add(candidates);
+				}
 			}
 		}
 		else {
@@ -2150,10 +2540,43 @@ public class UMLModelDiff {
 						candidates.add(candidate);
 					}
 				}
-				processCandidates(candidates, refactorings, pastRefactorings);
+				if(!processCandidates(candidates, refactorings, pastRefactorings)) {
+					ambiguousCandidates.add(candidates);
+				}
+			}
+		}
+		for(List<MoveAttributeRefactoring> candidates : ambiguousCandidates) {
+			MoveAttributeRefactoring candidate = candidateFromClassOfOtherMovedAttributes(candidates, refactorings);
+			if(candidate != null) {
+				processCandidates(List.of(candidate), refactorings, pastRefactorings);
 			}
 		}
 		return refactorings;
+	}
+
+	//among candidates without other evidence, the one moved from the class from which the most other attributes moved to the same class, i.e., context_
+	//of PersistentCache and not of LocalCache, when stats_ and stats_mutex_ moved from PersistentCache to TieredCache, or none when no class has the most
+	private static MoveAttributeRefactoring candidateFromClassOfOtherMovedAttributes(List<MoveAttributeRefactoring> candidates, List<MoveAttributeRefactoring> movedAttributes) {
+		MoveAttributeRefactoring best = null;
+		int bestCount = 0;
+		boolean tie = false;
+		for(MoveAttributeRefactoring candidate : candidates) {
+			int count = 0;
+			for(MoveAttributeRefactoring moved : movedAttributes) {
+				if(moved.getSourceClassName().equals(candidate.getSourceClassName()) && moved.getTargetClassName().equals(candidate.getTargetClassName())) {
+					count++;
+				}
+			}
+			if(count > bestCount) {
+				best = candidate;
+				bestCount = count;
+				tie = false;
+			}
+			else if(count == bestCount && count > 0) {
+				tie = true;
+			}
+		}
+		return tie ? null : best;
 	}
 
 	//after all refactorings are detected, so that the detection decisions and the matching of the other statements stay as they are
@@ -2232,7 +2655,8 @@ public class UMLModelDiff {
 		return filtered;
 	}
 
-	private void processCandidates(List<MoveAttributeRefactoring> candidates, List<MoveAttributeRefactoring> refactorings, Set<Refactoring> pastRefactorings) throws RefactoringMinerTimedOutException {
+	//false when several candidates have no evidence of compatibility, so that none of them is chosen
+	private boolean processCandidates(List<MoveAttributeRefactoring> candidates, List<MoveAttributeRefactoring> refactorings, Set<Refactoring> pastRefactorings) throws RefactoringMinerTimedOutException {
 		if(candidates.size() > 1) {
 			TreeMap<Integer, List<MoveAttributeRefactoring>> map = new TreeMap<Integer, List<MoveAttributeRefactoring>>();
 			for(MoveAttributeRefactoring candidate : candidates) {
@@ -2256,6 +2680,9 @@ public class UMLModelDiff {
 					}
 					pastRefactorings.addAll(attributeDiff.getRefactorings());
 				}
+			}
+			else {
+				return false;
 			}
 		}
 		else if(candidates.size() == 1) {
@@ -2284,6 +2711,8 @@ public class UMLModelDiff {
 				refactorings.remove(conflictingRefactoring);
 				UMLAttributeDiff conflictingAttributeDiff = conflictingRefactoring.getAttributeDiff().get();
 				pastRefactorings.removeAll(conflictingAttributeDiff.getRefactorings());
+				//the AST diff maps the moved attribute diffs, i.e., Database._id moved to CollectionProps instead of pulled up to DatabaseProps of compass 63036d30
+				movedAttributeDiffList.remove(conflictingAttributeDiff);
 				refactorings.addAll(candidates);
 				for(MoveAttributeRefactoring moveAttributeRefactoring : candidates) {
 					UMLAttributeDiff attributeDiff = moveAttributeRefactoring.getAttributeDiff().get();
@@ -2294,6 +2723,17 @@ public class UMLModelDiff {
 				}
 			}
 		}
+		return true;
+	}
+
+	//a variable with a value is not moved to a member of a type alias or interface without a value, as the member declares only the type of a value,
+	//i.e., const logger = createNoopLogger() of import.spec.ts -> logger: Logger of type ThunkExtraArg in connections-store-redux.ts (compass 00209272)
+	private static boolean valueMovedIntoTypeMember(UMLAttribute removedAttribute, UMLAttribute addedAttribute, UMLAbstractClass addedClass) {
+		if(removedAttribute.getVariableDeclaration() == null || removedAttribute.getVariableDeclaration().getInitializer() == null ||
+				addedAttribute.getVariableDeclaration() == null || addedAttribute.getVariableDeclaration().getInitializer() != null) {
+			return false;
+		}
+		return addedClass instanceof UMLClass umlClass && (umlClass.isTypeAlias() || umlClass.isInterface());
 	}
 
 	private MoveAttributeRefactoring processPairOfAttributes(UMLAttribute addedAttribute, UMLAttribute removedAttribute, Map<Replacement,
@@ -2331,18 +2771,12 @@ public class UMLModelDiff {
 				(addedAttribute.getType().equals(removedAttribute.getType()) || (removedAttribute instanceof UMLEnumConstant && addedAttribute instanceof UMLEnumConstant))) {
 			if(isSubclassOf(removedAttribute.getClassName(), addedAttribute.getClassName())) {
 				UMLAttributeDiff attributeDiff = new UMLAttributeDiff(removedAttribute, addedAttribute, operationBodyMapperList); 
-				if(!movedAttributeDiffList.contains(attributeDiff)) {
-					movedAttributeDiffList.add(attributeDiff);
-				}
 				PullUpAttributeRefactoring pullUpAttribute = new PullUpAttributeRefactoring(attributeDiff);
 				checkForOverlappingExtractInlineAttributeRefactoringInMovedAttribute(attributeDiff);
 				return pullUpAttribute;
 			}
 			else if(isSubclassOf(addedAttribute.getClassName(), removedAttribute.getClassName())) {
 				UMLAttributeDiff attributeDiff = new UMLAttributeDiff(removedAttribute, addedAttribute, operationBodyMapperList); 
-				if(!movedAttributeDiffList.contains(attributeDiff)) {
-					movedAttributeDiffList.add(attributeDiff);
-				}
 				PushDownAttributeRefactoring pushDownAttribute = new PushDownAttributeRefactoring(attributeDiff);
 				checkForOverlappingExtractInlineAttributeRefactoringInMovedAttribute(attributeDiff);
 				return pushDownAttribute;
@@ -2350,9 +2784,6 @@ public class UMLModelDiff {
 			else if(removedAttribute.getLocationInfo().getFilePath().equals(addedAttribute.getLocationInfo().getFilePath()) &&
 					!removedAttribute.getClassName().equals(addedAttribute.getClassName())) {
 				UMLAttributeDiff attributeDiff = new UMLAttributeDiff(removedAttribute, addedAttribute, operationBodyMapperList);
-				if(!movedAttributeDiffList.contains(attributeDiff)) {
-					movedAttributeDiffList.add(attributeDiff);
-				}
 				MoveAttributeRefactoring moveAttribute = new MoveAttributeRefactoring(attributeDiff);
 				checkForOverlappingExtractInlineAttributeRefactoringInMovedAttribute(attributeDiff);
 				return moveAttribute;
@@ -2381,9 +2812,6 @@ public class UMLModelDiff {
 						}
 					}
 					if(!initializerWithMethodCallReplacement) {
-						if(!movedAttributeDiffList.contains(attributeDiff)) {
-							movedAttributeDiffList.add(attributeDiff);
-						}
 						MoveAttributeRefactoring moveAttribute = new MoveAttributeRefactoring(attributeDiff);
 						checkForOverlappingExtractInlineAttributeRefactoringInMovedAttribute(attributeDiff);
 						return moveAttribute;
@@ -2400,9 +2828,6 @@ public class UMLModelDiff {
 				UMLClassBaseDiff classDiff2 = getUMLClassDiff(addedAttribute.getClassName());
 				boolean sameClass = classDiff1 != null && classDiff2 != null && classDiff1.equals(classDiff2);
 				if(!sameClass) {
-					if(!movedAttributeDiffList.contains(attributeDiff)) {
-						movedAttributeDiffList.add(attributeDiff);
-					}
 					Set<CandidateAttributeRefactoring> candidates = renameMap.get(rename);
 					MoveAndRenameAttributeRefactoring moveAttribute = new MoveAndRenameAttributeRefactoring(attributeDiff, candidates);
 					checkForOverlappingExtractInlineAttributeRefactoringInMovedAttribute(attributeDiff);
@@ -2844,6 +3269,9 @@ public class UMLModelDiff {
 			addedAttributes.addAll(classDiff.getAddedAttributes());
 			addedAttributes.addAll(classDiff.getAddedEnumConstants());
 		}
+		for(UMLClassTypeAliasDiff classTypeAliasDiff : classTypeAliasDiffList) {
+			addedAttributes.addAll(classTypeAliasDiff.getAddedAttributes());
+		}
 		return addedAttributes;
 	}
 
@@ -2860,6 +3288,9 @@ public class UMLModelDiff {
 		for(UMLClassRenameDiff classDiff : classRenameDiffList) {
 			removedAttributes.addAll(classDiff.getRemovedAttributes());
 			removedAttributes.addAll(classDiff.getRemovedEnumConstants());
+		}
+		for(UMLClassTypeAliasDiff classTypeAliasDiff : classTypeAliasDiffList) {
+			removedAttributes.addAll(classTypeAliasDiff.getRemovedAttributes());
 		}
 		return removedAttributes;
 	}
@@ -2918,6 +3349,9 @@ public class UMLModelDiff {
 		for(UMLClassDiff classDiff : commonClassDiffList) {
 			addedOperations.addAll(classDiff.getAddedOperations());
 		}
+		for(UMLClassTypeAliasDiff classTypeAliasDiff : classTypeAliasDiffList) {
+			addedOperations.addAll(classTypeAliasDiff.getAddedOperations());
+		}
 		return addedOperations;
 	}
 
@@ -2925,7 +3359,9 @@ public class UMLModelDiff {
 		List<UMLOperation> removedOperations = new ArrayList<UMLOperation>();
 		for(UMLClassDiff classDiff : commonClassDiffList) {
 			for(UMLOperationBodyMapper mapper : classDiff.getOperationBodyMapperList()) {
-				if(mapper.getOperation1() != null && mapper.getContainer1().getBody() != null && mapper.getContainer2().getBody() == null) {
+				//an arrow function with an expression body is not abstract, i.e., const refetch = useCallback((variables) => subscription.refetch(variables), ...)
+				if(mapper.getOperation1() != null && mapper.getContainer1().getBody() != null && mapper.getContainer2().getBody() == null &&
+						!(mapper.getOperation2() != null && mapper.getOperation2().getDefaultExpression() != null)) {
 					removedOperations.add(mapper.getOperation1());
 				}
 			}
@@ -2953,6 +3389,9 @@ public class UMLModelDiff {
 				}
 			}
 		}
+		for(UMLClassTypeAliasDiff classTypeAliasDiff : classTypeAliasDiffList) {
+			addedOperations.addAll(classTypeAliasDiff.getAddedOperations());
+		}
 		return addedOperations;
 	}
 
@@ -2967,6 +3406,9 @@ public class UMLModelDiff {
 		for(UMLClassRenameDiff classDiff : classRenameDiffList) {
 			addedOperations.addAll(classDiff.getAddedOperations());
 		}
+		for(UMLClassTypeAliasDiff classTypeAliasDiff : classTypeAliasDiffList) {
+			addedOperations.addAll(classTypeAliasDiff.getAddedOperations());
+		}
 		return addedOperations;
 	}
 
@@ -2974,6 +3416,9 @@ public class UMLModelDiff {
 		List<UMLOperation> removedOperations = new ArrayList<UMLOperation>();
 		for(UMLClassDiff classDiff : commonClassDiffList) {
 			removedOperations.addAll(classDiff.getRemovedOperations());
+		}
+		for(UMLClassTypeAliasDiff classTypeAliasDiff : classTypeAliasDiffList) {
+			removedOperations.addAll(classTypeAliasDiff.getRemovedOperations());
 		}
 		return removedOperations;
 	}
@@ -3005,6 +3450,9 @@ public class UMLModelDiff {
 		for(UMLClassRenameDiff classDiff : classRenameDiffList) {
 			removedOperations.addAll(classDiff.getRemovedOperations());
 		}
+		for(UMLClassTypeAliasDiff classTypeAliasDiff : classTypeAliasDiffList) {
+			removedOperations.addAll(classTypeAliasDiff.getRemovedOperations());
+		}
 		return removedOperations;
 	}
 
@@ -3018,6 +3466,9 @@ public class UMLModelDiff {
 					removedOperations.add(extractRef.getInlinedOperation());
 				}
 			}
+		}
+		for(UMLClassTypeAliasDiff classTypeAliasDiff : classTypeAliasDiffList) {
+			removedOperations.addAll(classTypeAliasDiff.getRemovedOperations());
 		}
 		return removedOperations;
 	}
@@ -3073,6 +3524,12 @@ public class UMLModelDiff {
 			UMLType addedClassSuperType = addedClass.getSuperclass();
 			if(!addedClass.isInterface()) {
 				for(UMLClassBaseDiff classDiff : classDiffs) {
+					//an object literal (not a Kotlin object declaration) is a value, and not extracted from the members of a type, i.e., const tabsProps = { namespace, initialAggregation, ... }
+					//in the component CollectionTab is not extracted from type CollectionState = { ...; initialAggregation?: unknown; ... } (compass 63036d30)
+					if(addedClass.isObject() && addedClass.getLocationInfo().getCodeElementType() != CodeElementType.OBJECT_DECLARATION &&
+							(classDiff.getOriginalClass().isTypeAlias() || classDiff.getOriginalClass().isInterface())) {
+						continue;
+					}
 					UMLType classDiffSuperType = classDiff.getNewSuperclass();
 					boolean commonSuperType = addedClassSuperType != null && classDiffSuperType != null &&
 							addedClassSuperType.getClassType().equals(classDiffSuperType.getClassType());
@@ -3248,13 +3705,15 @@ public class UMLModelDiff {
 		for(UMLAttribute attribute : classDiff.getRemovedAttributes()) {
 			UMLAttribute matchedAttribute = umlClass.attributeWithTheSameNameIgnoringChangedType(attribute);
 			if(matchedAttribute != null) {
-				commonAttributes.put(attribute, matchedAttribute);
+				if(!valueMovedIntoTypeMember(attribute, matchedAttribute, umlClass)) {
+					commonAttributes.put(attribute, matchedAttribute);
+				}
 			}
 			else if(attributeOfExtractedClassType != null) {
 				for(UMLAttribute addedClassAttribute : umlClass.getAttributes()) {
 					if(attribute.getType().equalClassType(addedClassAttribute.getType())) {
-						String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(attribute.getName());
-						String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(addedClassAttribute.getName());
+						String[] tokens1 = LeafType.splitCamelCase(attribute.getName());
+						String[] tokens2 = LeafType.splitCamelCase(addedClassAttribute.getName());
 						boolean matchFound = false;
 						for(String token1 : tokens1) {
 							for(String token2 : tokens2) {
@@ -3313,7 +3772,8 @@ public class UMLModelDiff {
 				subclassExtraction = true;
 			}
 		}
-		if(commonOperations.size() > threshold || commonAttributes.size() > threshold || ((innerClassExtracted || subclassExtraction) && commonOperations.size() + commonAttributes.size() >= 1)) {
+		if((commonOperations.size() > threshold || commonAttributes.size() > threshold || ((innerClassExtracted || subclassExtraction) && commonOperations.size() + commonAttributes.size() >= 1)) &&
+				!onlyRetypedTypeAliasMembers(classDiff.getOriginalClass(), umlClass)) {
 			ExtractClassRefactoring extractClassRefactoring = new ExtractClassRefactoring(umlClass, classDiff, commonOperations, commonAttributes, attributeOfExtractedClassType);
 			Set<UMLAttributeDiff> diffsToBeRemoved = new LinkedHashSet<UMLAttributeDiff>();
 			for(UMLAttributeDiff diff : classDiff.getAttributeDiffList()) {
@@ -3494,6 +3954,24 @@ public class UMLModelDiff {
 		return count;
 	}
 
+	//the move of a member to a class of the parent refactoring: up to an extracted superclass, down to an extracted subclass,
+	//or else to another class, i.e., the class extracted from, merged into or split from the original class
+	private static MoveOperationRefactoring moveOperationRefactoring(UMLOperationBodyMapper mapper, RefactoringType parentType) throws RefactoringMinerTimedOutException {
+		return switch(parentType) {
+			case EXTRACT_SUPERCLASS -> new PullUpOperationRefactoring(mapper);
+			case EXTRACT_SUBCLASS -> new PushDownOperationRefactoring(mapper);
+			default -> new MoveOperationRefactoring(mapper);
+		};
+	}
+
+	private static MoveAttributeRefactoring moveAttributeRefactoring(UMLAttributeDiff attributeDiff, RefactoringType parentType) {
+		return switch(parentType) {
+			case EXTRACT_SUPERCLASS -> new PullUpAttributeRefactoring(attributeDiff);
+			case EXTRACT_SUBCLASS -> new PushDownAttributeRefactoring(attributeDiff);
+			default -> new MoveAttributeRefactoring(attributeDiff);
+		};
+	}
+
 	private void detectSubRefactorings(UMLClassBaseDiff classDiff, UMLClass addedClass, RefactoringType parentType) throws RefactoringMinerTimedOutException {
 		int refactoringsBefore = refactorings.size();
 		Constants LANG1 = classDiff.LANG1;
@@ -3524,16 +4002,7 @@ public class UMLModelDiff {
 					if(!parentType.equals(RefactoringType.EXTRACT_SUBCLASS)) {
 						classDiff.getRemovedOperations().remove(removedOperation);
 					}
-					MoveOperationRefactoring ref = null;
-					if(parentType.equals(RefactoringType.EXTRACT_SUPERCLASS)) {
-						ref = new PullUpOperationRefactoring(mapper);
-					}
-					else if(parentType.equals(RefactoringType.EXTRACT_CLASS) || parentType.equals(RefactoringType.MERGE_CLASS)) {
-						ref = new MoveOperationRefactoring(mapper);
-					}
-					else if(parentType.equals(RefactoringType.EXTRACT_SUBCLASS)) {
-						ref = new PushDownOperationRefactoring(mapper);
-					}
+					MoveOperationRefactoring ref = moveOperationRefactoring(mapper, parentType);
 					this.refactorings.add(ref);
 					refactorings.addAll(mapper.getRefactorings());
 					for(CandidateAttributeRefactoring candidate : mapper.getCandidateAttributeRenames()) {
@@ -3568,6 +4037,16 @@ public class UMLModelDiff {
 		}
 		for(UMLAttribute addedAttribute : addedClass.getAttributes()) {
 			UMLAttribute removedAttribute = classDiff.containsRemovedAttributeWithTheSameSignature(addedAttribute);
+			//the attribute with the same name the class diff paired with the added attribute, and not another one with the same name, i.e., type: 'oidc-attempt-connect-notify-device-auth'
+			//of the member of the union Action that became OidcNotifyDeviceAuthAction, and not type: 'attempt-connect' of another member (compass 00209272)
+			if(removedAttribute == null) {
+				for(UMLAttributeDiff diff : classDiff.getAttributeDiffList()) {
+					if(diff.getAddedAttribute().equals(addedAttribute) && !diff.isRenamed() && diff.getRemovedAttribute().getUnionMember() >= 0) {
+						removedAttribute = diff.getRemovedAttribute();
+						break;
+					}
+				}
+			}
 			if(parentType.equals(RefactoringType.MERGE_CLASS) && removedAttribute == null) {
 				removedAttribute = classDiff.getOriginalClass().attributeWithTheSameSignature(addedAttribute);
 			}
@@ -3597,18 +4076,9 @@ public class UMLModelDiff {
 					classDiff.getAttributeDiffList().remove(renameDiff);
 					classDiff.getAddedAttributes().add(renameDiff.getAddedAttribute());
 				}
-				Refactoring ref = null;
 				ArrayList<UMLOperationBodyMapper> operationBodyMapperList = new ArrayList<>();
 				UMLAttributeDiff attributeDiff = new UMLAttributeDiff(removedAttribute, addedAttribute, operationBodyMapperList);
-				if(parentType.equals(RefactoringType.EXTRACT_SUPERCLASS)) {
-					ref = new PullUpAttributeRefactoring(attributeDiff);
-				}
-				else if(parentType.equals(RefactoringType.EXTRACT_CLASS) || parentType.equals(RefactoringType.MERGE_CLASS)) {
-					ref = new MoveAttributeRefactoring(attributeDiff);
-				}
-				else if(parentType.equals(RefactoringType.EXTRACT_SUBCLASS)) {
-					ref = new PushDownAttributeRefactoring(attributeDiff);
-				}
+				Refactoring ref = moveAttributeRefactoring(attributeDiff, parentType);
 				Set<Refactoring> conflictingRefactorings = movedAttributeRenamed(removedAttribute.getVariableDeclaration(), addedAttribute.getVariableDeclaration(), new LinkedHashSet<>(classDiff.getRefactoringsBeforePostProcessing()));
 				if(!conflictingRefactorings.isEmpty()) {
 					classDiff.getRefactoringsBeforePostProcessing().removeAll(conflictingRefactorings);
@@ -3619,15 +4089,7 @@ public class UMLModelDiff {
 					movedAttributeDiffList.add(attributeDiff);
 					for(UMLOperationBodyMapper mapper : operationBodyMapperList) {
 						if(mapper.getContainer1().getPropertyAccessor().isPresent() && mapper.getContainer2().getPropertyAccessor().isPresent()) {
-							if(parentType.equals(RefactoringType.EXTRACT_SUPERCLASS)) {
-								this.refactorings.add(new PullUpOperationRefactoring(mapper));
-							}
-							else if(parentType.equals(RefactoringType.EXTRACT_CLASS) || parentType.equals(RefactoringType.MERGE_CLASS)) {
-								this.refactorings.add(new MoveOperationRefactoring(mapper));
-							}
-							else if(parentType.equals(RefactoringType.EXTRACT_SUBCLASS)) {
-								this.refactorings.add(new PushDownOperationRefactoring(mapper));
-							}
+							this.refactorings.add(moveOperationRefactoring(mapper, parentType));
 						}
 					}
 				}
@@ -3725,6 +4187,18 @@ public class UMLModelDiff {
 		return null;
 	}
 
+	//a function moved into a function nesting it, with the same Move Method logic as for a nested function moved to its container,
+	//i.e., the functions of a module wrapped in the function applyDecs2203Factory() { function memberDec(...) {...} ... }
+	public MoveOperationRefactoring operationMovedToNestedOperation(UMLOperation operation, UMLOperation nestedOperation, UMLAbstractClassDiff classDiff) throws RefactoringMinerTimedOutException {
+		if(operation.getName().equals(nestedOperation.getName())) {
+			UMLOperationBodyMapper mapper = new UMLOperationBodyMapper(operation, nestedOperation, classDiff);
+			if(movedMethodSignature(operation, nestedOperation, mapper, false) && !refactoringListContainsAnotherMoveRefactoringWithTheSameOperations(operation, nestedOperation)) {
+				return new MoveOperationRefactoring(mapper);
+			}
+		}
+		return null;
+	}
+
 	private static boolean callsOperation(VariableDeclarationContainer container, String name) {
 		for(AbstractCall invocation : container.getAllOperationInvocations()) {
 			if(invocation.getName().equals(name) && invocation.getExpression() == null) {
@@ -3758,11 +4232,24 @@ public class UMLModelDiff {
 		List<Refactoring> refactorings = new ArrayList<Refactoring>();
 		List<UMLClass> addedClassesToBeRemoved = new ArrayList<>();
 		for(UMLClassDiff classDiff : commonClassDiffList) {
-			for(UMLAnonymousClass anonymousClass : classDiff.getRemovedAnonymousClasses()) {
+			//the mappers of the parent containers, including the operations of object literals already replaced with module-level objects
+			List<UMLOperationBodyMapper> parentMappers = new ArrayList<>(classDiff.getOperationBodyMapperList());
+			//the object literals nested in the operations of other removed object literals come after them, so that their parent mappers exist
+			List<UMLAnonymousClass> removedAnonymousClasses = new ArrayList<>(classDiff.getRemovedAnonymousClasses());
+			List<UMLAnonymousClass> nestedObjectLiterals = new ArrayList<>();
+			for(UMLAnonymousClass anonymousClass : removedAnonymousClasses) {
+				if(PathFileUtils.isTypeScriptFile(anonymousClass.getSourceFile()) &&
+						removedAnonymousClasses.stream().anyMatch(other -> other != anonymousClass && other.getLocationInfo().subsumes(anonymousClass.getLocationInfo()))) {
+					nestedObjectLiterals.add(anonymousClass);
+				}
+			}
+			removedAnonymousClasses.removeAll(nestedObjectLiterals);
+			removedAnonymousClasses.addAll(nestedObjectLiterals);
+			for(UMLAnonymousClass anonymousClass : removedAnonymousClasses) {
 				List<UMLAnonymousToClassDiff> matchingDiffs = new ArrayList<>();
 				for(UMLClass addedClass : addedClasses) {
 					MatchResult matchResult = anonymousClass.hasSameAttributesAndOperations(addedClass);
-					if(matchResult.getMatchedOperations() > 0 || matchResult.getMatchedAttributes() > 0) {
+					if(matchResult.getMatchedOperations() > 0 || matchResult.getMatchedAttributes() > 0 || objectLiteralReferenceFound(parentMappers, anonymousClass, addedClass)) {
 						UMLAnonymousToClassDiff diff = new UMLAnonymousToClassDiff(anonymousClass, addedClass, this);
 						diff.process();
 						List<UMLOperationBodyMapper> matchedOperationMappers = diff.getOperationBodyMapperList();
@@ -3771,9 +4258,20 @@ public class UMLModelDiff {
 						}
 					}
 				}
+				if(matchingDiffs.size() > 1) {
+					List<UMLAnonymousToClassDiff> referencedDiffs = new ArrayList<>();
+					for(UMLAnonymousToClassDiff diff : matchingDiffs) {
+						if(objectLiteralReferenceFound(parentMappers, anonymousClass, diff.getNextClass())) {
+							referencedDiffs.add(diff);
+						}
+					}
+					if(referencedDiffs.size() == 1) {
+						matchingDiffs = referencedDiffs;
+					}
+				}
 				if(matchingDiffs.size() == 1) {
 					UMLAnonymousToClassDiff diff = matchingDiffs.get(0);
-					if((diff.containsStatementMappings() && constructorCallFound(classDiff, diff)) || diff.identicalAttributesAndAllMethodsMatched()) {
+					if((diff.containsStatementMappings() && (constructorCallFound(classDiff, diff) || objectLiteralReferenceFound(parentMappers, anonymousClass, diff.getNextClass()))) || diff.identicalAttributesAndAllMethodsMatched()) {
 						List<Refactoring> anonymousClassDiffRefactorings = diff.getRefactorings();
 						Set<Refactoring> toBeRemoved = new LinkedHashSet<>();
 						for(Refactoring r : anonymousClassDiffRefactorings) {
@@ -3798,6 +4296,7 @@ public class UMLModelDiff {
 						refactorings.addAll(anonymousClassDiffRefactorings);
 						refactorings.add(refactoring);
 						addedClassesToBeRemoved.add(diff.getNextClass());
+						parentMappers.addAll(diff.getOperationBodyMapperList());
 					}
 				}
 				else if(matchingDiffs.size() > 1) {
@@ -3837,13 +4336,43 @@ public class UMLModelDiff {
 		return refactorings;
 	}
 
+	//a JavaScript object literal replaced with a module-level object, which the parent container references by name, i.e., traverse(node, { enter: function (node) {...} }) and traverse(node, traverser)
+	private static boolean objectLiteralReferenceFound(List<UMLOperationBodyMapper> parentMappers, UMLAnonymousClass anonymousClass, UMLClass addedClass) {
+		if(!PathFileUtils.isTypeScriptFile(anonymousClass.getSourceFile()) || !anonymousClass.getSourceFile().equals(addedClass.getSourceFile())) {
+			return false;
+		}
+		//the innermost mapped container enclosing the object literal, i.e., a function or the operation of an enclosing object literal
+		UMLOperationBodyMapper parentMapper = null;
+		for(UMLOperationBodyMapper mapper : parentMappers) {
+			LocationInfo location1 = mapper.getContainer1().getLocationInfo();
+			if(location1.getFilePath().equals(anonymousClass.getSourceFile()) && location1.subsumes(anonymousClass.getLocationInfo()) &&
+					(parentMapper == null || parentMapper.getContainer1().getLocationInfo().subsumes(location1))) {
+				parentMapper = mapper;
+			}
+		}
+		String name = addedClass.getNonQualifiedName();
+		return parentMapper != null && referencesName(parentMapper.getContainer2(), name) && !referencesName(parentMapper.getContainer1(), name);
+	}
+
+	private static boolean referencesName(VariableDeclarationContainer container, String name) {
+		if(container.getAllVariables().contains(name)) {
+			return true;
+		}
+		for(AbstractCall call : container.getAllOperationInvocations()) {
+			if(call.arguments().contains(name)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private boolean nameCompatibility(UMLAnonymousToClassDiff anonymousToClassDiff) {
 		VariableDeclarationContainer container = anonymousToClassDiff.getOriginalClass().getParentContainers().iterator().next();
 		if(anonymousToClassDiff.getNextClassName().startsWith(container.getClassName())) {
 			return true;
 		}
-		String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(container.getClassName());
-		String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(anonymousToClassDiff.getNextClassName());
+		String[] tokens1 = LeafType.splitCamelCase(container.getClassName());
+		String[] tokens2 = LeafType.splitCamelCase(anonymousToClassDiff.getNextClassName());
 		int commonTokens = 0;
 		for(String token1 : tokens1) {
 			for(String token2 : tokens2) {
@@ -4235,6 +4764,308 @@ public class UMLModelDiff {
 		}
 	}
 
+	//an inline type replaced by an added type alias of the same type, in a declaration of an operation or in an attribute, is extracted to the type alias, one extraction
+	//for each operation or attribute, and the type changes of the declarations are reported too, i.e., the parameter type { options: PlanningSessionOptions; canPlan: boolean; ... }
+	//of PlanningSessionOptionsList -> OptionsListProps, where type OptionsListProps = { options: PlanningSessionOptions; canPlan: boolean; viewerId: string; ... }
+	//(NikolAI pull request 271 PlanningSessionOptions.tsx), and the return type (HprofParser) -> List<Exclusion> of exclusionsFactory -> ExclusionsFactory,
+	//where typealias ExclusionsFactory = (HprofParser) -> List<Exclusion> (leakcanary 01210bbb Exclusion.kt)
+	private void identifyExtractTypeAliasRefactorings() {
+		Map<Pair<UMLTypeDeclaration, Pair<VariableDeclarationContainer, VariableDeclarationContainer>>, Set<ChangeTypeRefactoring>> typeChanges = new LinkedHashMap<>();
+		for(Refactoring refactoring : refactorings) {
+			UMLType originalType = ExtractTypeAliasRefactoring.originalType(refactoring);
+			if(originalType != null) {
+				VariableDeclarationContainer containerAfter = ExtractTypeAliasRefactoring.containerAfter(refactoring);
+				UMLTypeDeclaration typeAlias = extractedTypeAlias(originalType, ExtractTypeAliasRefactoring.changedType(refactoring), containerAfter);
+				if(typeAlias != null) {
+					typeChanges.computeIfAbsent(Pair.of(typeAlias, Pair.of(ExtractTypeAliasRefactoring.containerBefore(refactoring), containerAfter)), k -> new LinkedHashSet<>()).add((ChangeTypeRefactoring)refactoring);
+				}
+			}
+		}
+		for(Map.Entry<Pair<UMLTypeDeclaration, Pair<VariableDeclarationContainer, VariableDeclarationContainer>>, Set<ChangeTypeRefactoring>> entry : typeChanges.entrySet()) {
+			Pair<VariableDeclarationContainer, VariableDeclarationContainer> containers = entry.getKey().getRight();
+			refactorings.add(new ExtractTypeAliasRefactoring(entry.getKey().getLeft(), containers.getLeft(), containers.getRight(), entry.getValue()));
+		}
+	}
+
+	//a type declaration replaced by a type alias, whose members are moved to an added type alias that the replacing type alias aliases, is extracted to the added type alias,
+	//i.e., interface SortProps extends Omit<ButtonProps, 'onChange'> { sort: SortValue; ...; onChange?(sort: SortValue): void } -> type CustomProps = { sort: SortValue; ...;
+	//onChange?(sort: SortValue): void } and type SortProps = Overwrite<ButtonProps, CustomProps> (start-ui-web e94236ec Sort/index.tsx); the moves are reported too
+	private List<ExtractTypeAliasRefactoring> identifyExtractTypeAliasFromTypeDeclarations(Set<Refactoring> refactorings) {
+		List<ExtractTypeAliasRefactoring> extractions = new ArrayList<>();
+		for(UMLClassTypeAliasDiff classTypeAliasDiff : classTypeAliasDiffList) {
+			if(!(classTypeAliasDiff.getOriginalDeclaration() instanceof UMLClass originalClass) || !(classTypeAliasDiff.getNextDeclaration() instanceof UMLTypeAlias nextTypeAlias)) {
+				continue;
+			}
+			//the file and the name of each target class, since the modules of files with the same name, like index.tsx, have the same name
+			Set<Pair<String, String>> targetClasses = new LinkedHashSet<>();
+			for(Refactoring refactoring : refactorings) {
+				if(refactoring instanceof MoveAttributeRefactoring move && move.getOriginalAttribute().getClassName().equals(originalClass.getName())) {
+					targetClasses.add(Pair.of(move.getMovedAttribute().getLocationInfo().getFilePath(), move.getMovedAttribute().getClassName()));
+				}
+				else if(refactoring instanceof MoveOperationRefactoring move && move.getOriginalOperation().getClassName().equals(originalClass.getName())) {
+					targetClasses.add(Pair.of(move.getMovedOperation().getLocationInfo().getFilePath(), move.getMovedOperation().getClassName()));
+				}
+			}
+			for(UMLClass addedClass : addedClasses) {
+				if(addedClass.isTypeAlias() && targetClasses.contains(Pair.of(addedClass.getLocationInfo().getFilePath(), addedClass.getName())) && referencesType(nextTypeAlias.getRightType(), addedClass.getNonQualifiedName())) {
+					extractions.add(new ExtractTypeAliasRefactoring(addedClass, originalClass, nextTypeAlias));
+				}
+			}
+		}
+		return extractions;
+	}
+
+	//whether the type is, or contains as a type argument or as a member, the named type, i.e., CustomProps in Overwrite<ButtonProps, CustomProps>
+	private static boolean referencesType(UMLType type, String typeName) {
+		if(type == null) {
+			return false;
+		}
+		if(type.getClassType().equals(typeName)) {
+			return true;
+		}
+		for(UMLType typeArgument : type.getTypeArguments()) {
+			if(referencesType(typeArgument, typeName)) {
+				return true;
+			}
+		}
+		if(type instanceof ListCompositeType composite) {
+			for(UMLType member : composite.getTypes()) {
+				if(referencesType(member, typeName)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	//the added type alias the changed type names, preferring the one in the file of the operation or attribute: a type alias class declaring every member
+	//of the original type literal with the same type, or a type alias whose aliased type is the original type
+	private UMLTypeDeclaration extractedTypeAlias(UMLType originalType, UMLType changedType, VariableDeclarationContainer containerAfter) {
+		if(originalType == null || changedType == null) {
+			return null;
+		}
+		String filePath = containerAfter.getLocationInfo().getFilePath();
+		UMLTypeDeclaration typeAlias = null;
+		if(originalType instanceof ListCompositeType literal && literal.getKind() == ListCompositeType.Kind.LITERAL) {
+			if(literal.getKeys().isEmpty() || literal.getKeys().size() != literal.getTypes().size()) {
+				return null;
+			}
+			for(UMLClass addedClass : addedClasses) {
+				if(addedClass.isTypeAlias() && addedClass.getNonQualifiedName().equals(changedType.getClassType()) && declaresMembers(addedClass, literal)) {
+					if(typeAlias == null || addedClass.getLocationInfo().getFilePath().equals(filePath)) {
+						typeAlias = addedClass;
+					}
+				}
+			}
+			return typeAlias;
+		}
+		for(UMLTypeAlias addedTypeAlias : unpairedAddedTypeAliases) {
+			if(addedTypeAlias.getNonQualifiedName().equals(changedType.getClassType()) && aliasesType(addedTypeAlias, changedType, originalType)) {
+				if(typeAlias == null || addedTypeAlias.getLocationInfo().getFilePath().equals(filePath)) {
+					typeAlias = addedTypeAlias;
+				}
+			}
+		}
+		return typeAlias;
+	}
+
+	//the type alias stands for the original type, when used with its own type parameters as type arguments,
+	//i.e., EffectEmitter<C> for ObservableEmitter<List<ConfigurationFeature.Effect<C>>>, where typealias EffectEmitter<C> = ObservableEmitter<List<ConfigurationFeature.Effect<C>>>
+	private static boolean aliasesType(UMLTypeAlias typeAlias, UMLType changedType, UMLType originalType) {
+		List<UMLTypeParameter> typeParameters = typeAlias.getTypeParameters();
+		List<UMLType> typeArguments = changedType.getTypeArguments();
+		if(typeParameters.size() != typeArguments.size()) {
+			return false;
+		}
+		for(int i=0; i<typeParameters.size(); i++) {
+			if(!typeParameters.get(i).getName().equals(typeArguments.get(i).toString())) {
+				return false;
+			}
+		}
+		return typeAlias.getRightType().equals(originalType);
+	}
+
+	private static boolean declaresMembers(UMLClass typeAlias, ListCompositeType literal) {
+		for(int i=0; i<literal.getKeys().size(); i++) {
+			String key = literal.getKeys().get(i).getString();
+			UMLType type = literal.getTypes().get(i);
+			boolean found = false;
+			for(UMLAttribute attribute : typeAlias.getAttributes()) {
+				if(attribute.getName().equals(key) && type.equals(attribute.getType())) {
+					found = true;
+					break;
+				}
+			}
+			if(!found) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	//the refactorings of the type aliases: the renamed type aliases and the type aliases with changed visibility of each pair of classes,
+	//the type aliases of a pair of classes in different files (a moved or renamed module) as moved, and the type aliases removed from a class
+	//and added to another class with the same name, when the name is unique among the removed and among the added type aliases,
+	//i.e., export type NotFoundCode = ... moved from contract.ts to http.ts
+	private List<Refactoring> identifyTypeAliasRefactorings() {
+		List<Refactoring> typeAliasRefactorings = new ArrayList<>();
+		List<UMLTypeAlias> removedTypeAliases = new ArrayList<>();
+		List<UMLTypeAlias> addedTypeAliases = new ArrayList<>();
+		Map<UMLTypeAlias, UMLClass> containers = new IdentityHashMap<>();
+		List<UMLClassBaseDiff> classDiffs = new ArrayList<>();
+		classDiffs.addAll(commonClassDiffList);
+		classDiffs.addAll(classMoveDiffList);
+		classDiffs.addAll(innerClassMoveDiffList);
+		classDiffs.addAll(classRenameDiffList);
+		for(UMLClassBaseDiff classDiff : classDiffs) {
+			for(UMLTypeAlias typeAlias : classDiff.getOriginalClass().getTypeAliasList()) {
+				containers.put(typeAlias, classDiff.getOriginalClass());
+			}
+			for(UMLTypeAlias typeAlias : classDiff.getNextClass().getTypeAliasList()) {
+				containers.put(typeAlias, classDiff.getNextClass());
+			}
+			Optional<UMLTypeAliasListDiff> typeAliasListDiff = classDiff.getTypeAliasListDiff();
+			if(typeAliasListDiff.isEmpty()) {
+				//one of the classes has no type aliases
+				removedTypeAliases.addAll(classDiff.getOriginalClass().getTypeAliasList());
+				addedTypeAliases.addAll(classDiff.getNextClass().getTypeAliasList());
+				continue;
+			}
+			//the type aliases of a moved or renamed class move with it, like its inner classes, while those of a module move when its namespace changes
+			boolean moved = classDiff.getOriginalClass().isModule() && classDiff.getNextClass().isModule() && namespaceChanged(classDiff.getOriginalClass(), classDiff.getNextClass());
+			if(moved) {
+				for(Pair<UMLTypeAlias, UMLTypeAlias> pair : typeAliasListDiff.get().getCommonTypeAliases()) {
+					typeAliasRefactorings.add(new MoveTypeAliasRefactoring(pair.getLeft(), pair.getRight()));
+				}
+			}
+			for(UMLTypeAliasDiff typeAliasDiff : typeAliasListDiff.get().getTypeAliasDiffs()) {
+				UMLTypeAlias typeAlias1 = typeAliasDiff.getRemovedTypeAlias();
+				UMLTypeAlias typeAlias2 = typeAliasDiff.getAddedTypeAlias();
+				if(typeAliasDiff.isNameChanged() && typeAliasDiff.isTypeChanged()) {
+					//the leftover type aliases paired by their position, which may be type aliases moved to or from other classes
+					removedTypeAliases.add(typeAlias1);
+					addedTypeAliases.add(typeAlias2);
+					continue;
+				}
+				if(typeAliasDiff.isNameChanged()) {
+					typeAliasRefactorings.add(moved ? new MoveAndRenameTypeAliasRefactoring(typeAlias1, typeAlias2) : new RenameTypeAliasRefactoring(typeAlias1, typeAlias2));
+				}
+				else if(moved) {
+					typeAliasRefactorings.add(new MoveTypeAliasRefactoring(typeAlias1, typeAlias2));
+				}
+				if(typeAliasDiff.isVisibilityChanged()) {
+					typeAliasRefactorings.add(new ChangeTypeAliasAccessModifierRefactoring(typeAlias1.getVisibility(), typeAlias2.getVisibility(), typeAlias1, typeAlias2));
+				}
+			}
+			removedTypeAliases.addAll(typeAliasListDiff.get().getRemovedTypeAliases());
+			addedTypeAliases.addAll(typeAliasListDiff.get().getAddedTypeAliases());
+		}
+		for(UMLClass removedClass : removedClasses) {
+			for(UMLTypeAlias typeAlias : removedClass.getTypeAliasList()) {
+				removedTypeAliases.add(typeAlias);
+				containers.put(typeAlias, removedClass);
+			}
+		}
+		for(UMLClass addedClass : addedClasses) {
+			for(UMLTypeAlias typeAlias : addedClass.getTypeAliasList()) {
+				addedTypeAliases.add(typeAlias);
+				containers.put(typeAlias, addedClass);
+			}
+		}
+		pairTypeAliasClassesAcrossFiles(removedTypeAliases, addedTypeAliases);
+		//the type aliases paired with classes are not removed or added
+		for(UMLClassTypeAliasDiff classTypeAliasDiff : classTypeAliasDiffList) {
+			typeAliasRefactorings.addAll(classTypeAliasDiff.getRefactorings());
+			removedTypeAliases.removeIf(typeAlias -> typeAlias == classTypeAliasDiff.getOriginalDeclaration());
+			addedTypeAliases.removeIf(typeAlias -> typeAlias == classTypeAliasDiff.getNextDeclaration());
+		}
+		Map<String, List<UMLTypeAlias>> removedByName = new LinkedHashMap<>();
+		for(UMLTypeAlias typeAlias : removedTypeAliases) {
+			removedByName.computeIfAbsent(typeAlias.getNonQualifiedName(), k -> new ArrayList<>()).add(typeAlias);
+		}
+		Map<String, List<UMLTypeAlias>> addedByName = new LinkedHashMap<>();
+		for(UMLTypeAlias typeAlias : addedTypeAliases) {
+			addedByName.computeIfAbsent(typeAlias.getNonQualifiedName(), k -> new ArrayList<>()).add(typeAlias);
+		}
+		for(String name : removedByName.keySet()) {
+			List<UMLTypeAlias> removed = removedByName.get(name);
+			List<UMLTypeAlias> added = addedByName.get(name);
+			if(removed.size() == 1 && added != null && added.size() == 1) {
+				UMLTypeAlias typeAlias1 = removed.get(0);
+				UMLTypeAlias typeAlias2 = added.get(0);
+				UMLClass container1 = containers.get(typeAlias1);
+				UMLClass container2 = containers.get(typeAlias2);
+				if(container1 != null && container2 != null && container1.isModule() && container2.isModule() && !namespaceChanged(container1, container2)) {
+					typeAliasDiffList.add(new UMLTypeAliasDiff(typeAlias1, typeAlias2));
+				}
+				else {
+					typeAliasRefactorings.add(new MoveTypeAliasRefactoring(typeAlias1, typeAlias2));
+				}
+				if(typeAlias1.getVisibility() != typeAlias2.getVisibility()) {
+					typeAliasRefactorings.add(new ChangeTypeAliasAccessModifierRefactoring(typeAlias1.getVisibility(), typeAlias2.getVisibility(), typeAlias1, typeAlias2));
+				}
+				addedTypeAliases.removeIf(typeAlias -> typeAlias == typeAlias2);
+			}
+		}
+		unpairedAddedTypeAliases.addAll(addedTypeAliases);
+		return typeAliasRefactorings;
+	}
+
+	//an object type alias, which is a class, removed from one file and declared with the same name as a type alias in another file, or the reverse, when no other
+	//removed or added declaration has the name, i.e., export type AtlasUserConfig = { enabledAIFeature: boolean } in util.ts moved to user-config-store.ts as
+	//export type AtlasUserConfig = z.infer<typeof AtlasUserConfigSchema> (compass 63036d30)
+	private void pairTypeAliasClassesAcrossFiles(List<UMLTypeAlias> removedTypeAliases, List<UMLTypeAlias> addedTypeAliases) {
+		for(UMLClass removedClass : new ArrayList<>(removedClasses)) {
+			UMLTypeAlias addedTypeAlias = removedClass.isTypeAlias() && !removedClass.isModule() ? onlyTypeAliasNamed(addedTypeAliases, removedClass.getNonQualifiedName()) : null;
+			if(addedTypeAlias != null && onlyTypeAliasNamed(removedTypeAliases, removedClass.getNonQualifiedName()) == null &&
+					typeAliasClassesNamed(removedClasses, removedClass.getNonQualifiedName()) == 1 && typeAliasClassesNamed(addedClasses, removedClass.getNonQualifiedName()) == 0) {
+				classTypeAliasDiffList.add(new UMLClassTypeAliasDiff(removedClass, addedTypeAlias));
+				removedClasses.remove(removedClass);
+			}
+		}
+		for(UMLClass addedClass : new ArrayList<>(addedClasses)) {
+			UMLTypeAlias removedTypeAlias = addedClass.isTypeAlias() && !addedClass.isModule() ? onlyTypeAliasNamed(removedTypeAliases, addedClass.getNonQualifiedName()) : null;
+			if(removedTypeAlias != null && onlyTypeAliasNamed(addedTypeAliases, addedClass.getNonQualifiedName()) == null &&
+					typeAliasClassesNamed(addedClasses, addedClass.getNonQualifiedName()) == 1 && typeAliasClassesNamed(removedClasses, addedClass.getNonQualifiedName()) == 0) {
+				classTypeAliasDiffList.add(new UMLClassTypeAliasDiff(removedTypeAlias, addedClass));
+				addedClasses.remove(addedClass);
+			}
+		}
+	}
+
+	//the only type alias with the name, or null when none or several have it
+	private static UMLTypeAlias onlyTypeAliasNamed(List<UMLTypeAlias> typeAliases, String name) {
+		UMLTypeAlias found = null;
+		for(UMLTypeAlias typeAlias : typeAliases) {
+			if(typeAlias.getNonQualifiedName().equals(name)) {
+				if(found != null) {
+					return null;
+				}
+				found = typeAlias;
+			}
+		}
+		return found;
+	}
+
+	private static int typeAliasClassesNamed(List<UMLClass> classes, String name) {
+		int count = 0;
+		for(UMLClass umlClass : classes) {
+			if(umlClass.isTypeAlias() && umlClass.getNonQualifiedName().equals(name)) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	//the namespace of the type aliases of a module: the package of a Kotlin file, i.e., private typealias Action stays in mockwebserver3.internal.duplex,
+	//when MockDuplexResponseBody.kt is renamed to MockStreamHandler.kt (okhttp 34bb1253), and the file of a TypeScript or Python module
+	private static boolean namespaceChanged(UMLClass module1, UMLClass module2) {
+		if(module1.getSourceFile().endsWith(".kt") && module2.getSourceFile().endsWith(".kt")) {
+			return !module1.getPackageName().equals(module2.getPackageName());
+		}
+		return !module1.getSourceFile().equals(module2.getSourceFile());
+	}
+
 	public List<Refactoring> getRefactorings() throws RefactoringMinerTimedOutException {
 		refactorings.addAll(getMoveRenameClassRefactorings());
 		refactorings.addAll(identifyConvertAnonymousClassToTypeRefactorings());
@@ -4294,55 +5125,104 @@ public class UMLModelDiff {
 				}
 			}
 		}
+		//the merged attributes by the class diff they are attributed to and the attribute they are merged into, so that the merges found in different functions are combined,
+		//i.e., use_mmap, use_direct_io and use_mlock -> load_mode of common_params in llama.cpp e6dd0e29, found in common_params_parser_init and other functions,
+		//while params.use_mmap with params : cmd_params is evidence for the merge in cmd_params only
+		Map<Pair<UMLClassBaseDiff, String>, Set<String>> mergedAttributeNames = new LinkedHashMap<>();
+		Map<Pair<UMLClassBaseDiff, String>, Set<CandidateMergeVariableRefactoring>> mergeEvidence = new LinkedHashMap<>();
 		for(MergeVariableReplacement merge : mergeMap.keySet()) {
-			UMLClassBaseDiff diff = null;
-			for(String mergedVariable : merge.getMergedVariables()) {
-				Replacement replacement = new Replacement(mergedVariable, merge.getAfter(), ReplacementType.VARIABLE_NAME);
-				diff = getUMLClassDiffWithAttribute(replacement);
+			for(CandidateMergeVariableRefactoring candidate : mergeMap.get(merge)) {
+				//all merged variables of the candidate must be attributes of the same class diff
+				UMLClassBaseDiff candidateDiff = null;
+				for(String mergedVariable : merge.getMergedVariables()) {
+					List<UMLClassBaseDiff> diffs = getUMLClassDiffsWithAttribute(new Replacement(mergedVariable, merge.getAfter(), ReplacementType.VARIABLE_NAME));
+					//the class declaring the attribute, not an inner class accessing the attribute of its outer class, i.e., edges in AllEdgeIterator of GraphHopperStorage
+					diffs.removeIf(d -> d.findAttributeInOriginalClass(mergedVariable) != null && !d.findAttributeInOriginalClass(mergedVariable).getClassName().equals(d.getOriginalClassName()));
+					UMLClassBaseDiff diff = diffs.isEmpty() ? null : diffs.size() == 1 ? diffs.get(0) : evidenceClassDiff(candidate.getOperationBefore(), mergedVariable, candidate.getReferences(), diffs);
+					if(diff == null && !diffs.isEmpty()) {
+						diff = diffs.get(0);
+					}
+					if(diff == null || (candidateDiff != null && candidateDiff != diff)) {
+						candidateDiff = null;
+						break;
+					}
+					candidateDiff = diff;
+				}
+				//the merged attributes moved to the class of the new attribute are not merged, i.e., edges -> baseGraph.edges of graphhopper 7f80425b, where edges moved to BaseGraph
+				if(candidateDiff != null && candidateDiff.movedAttributeCount(candidate) != merge.getMergedVariables().size() &&
+						!renamedToOtherAttribute(merge, candidateDiff)) {
+					Pair<UMLClassBaseDiff, String> key = Pair.of(candidateDiff, merge.getAfter());
+					mergedAttributeNames.computeIfAbsent(key, k -> new LinkedHashSet<>()).addAll(merge.getMergedVariables());
+					mergeEvidence.computeIfAbsent(key, k -> new LinkedHashSet<>()).add(candidate);
+				}
 			}
-			if(diff != null) {
+		}
+		//an attribute renamed to the attribute others are merged into in the same class is merged with them, i.e., use_mlock -> load_mode of llama_model_params
+		//in llama.cpp e6dd0e29, where the functions accessing use_mlock do not access the other merged attributes use_mmap and use_direct_io
+		for(Replacement pattern : renameMap.keySet()) {
+			String before = pattern.getBefore();
+			String after = pattern.getAfter();
+			if(before.contains(".") && after.contains(".")) {
+				before = before.substring(before.lastIndexOf(".") + 1);
+				after = after.substring(after.lastIndexOf(".") + 1);
+			}
+			for(Map.Entry<UMLClassBaseDiff, Set<CandidateAttributeRefactoring>> classEvidence : attributeRenameEvidence(getUMLClassDiffsWithAttribute(pattern), renameMap.get(pattern)).entrySet()) {
+				Pair<UMLClassBaseDiff, String> key = Pair.of(classEvidence.getKey(), after);
+				if(classEvidence.getKey() != null && mergedAttributeNames.containsKey(key) && mergedAttributeNames.get(key).size() > 1 &&
+						classEvidence.getValue().stream().anyMatch(c -> c.getOriginalVariableDeclaration() == null && c.getRenamedVariableDeclaration() == null)) {
+					mergedAttributeNames.get(key).add(before);
+				}
+			}
+		}
+		for(Pair<UMLClassBaseDiff, String> key : mergedAttributeNames.keySet()) {
+			UMLClassBaseDiff diff = key.getLeft();
+			Set<String> mergedAttributeNamesOfDiff = mergedAttributeNames.get(key);
+			//the attribute the others are merged into is new, and the merged attributes are removed
+			if(!diff.getOriginalClass().containsAttributeWithName(key.getRight()) && mergedAttributeNamesOfDiff.stream().noneMatch(diff.getNextClass()::containsAttributeWithName)) {
 				Set<UMLAttribute> mergedAttributes = new LinkedHashSet<UMLAttribute>();
 				Set<VariableDeclaration> mergedVariables = new LinkedHashSet<VariableDeclaration>();
-				for(String mergedVariable : merge.getMergedVariables()) {
+				for(String mergedVariable : mergedAttributeNamesOfDiff) {
 					UMLAttribute a1 = diff.findAttributeInOriginalClass(mergedVariable);
 					if(a1 != null) {
 						mergedAttributes.add(a1);
 						mergedVariables.add(a1.getVariableDeclaration());
 					}
 				}
-				UMLAttribute a2 = diff.findAttributeInNextClass(merge.getAfter());
-				Set<CandidateMergeVariableRefactoring> set = mergeMap.get(merge);
-				if(mergedVariables.size() > 1 && mergedVariables.size() == merge.getMergedVariables().size() && a2 != null && a2.getClassName().equals(diff.getNextClassName())) {
-					int movedAttributeCount = diff.movedAttributeCount(set.iterator().next());
-					if(movedAttributeCount != mergedAttributes.size()) {
-						MergeAttributeRefactoring ref = new MergeAttributeRefactoring(mergedAttributes, a2, diff.getOriginalClassName(), diff.getNextClassName(), set);
-						if(!refactorings.contains(ref)) {
-							refactorings.add(ref);
-							Set<Refactoring> conflictingRefactorings = attributeRenamed(mergedVariables, a2.getVariableDeclaration(), refactorings);
-							if(!conflictingRefactorings.isEmpty()) {
-								refactorings.removeAll(conflictingRefactorings);
+				UMLAttribute a2 = diff.findAttributeInNextClass(key.getRight());
+				Set<CandidateMergeVariableRefactoring> set = mergeEvidence.get(key);
+				if(mergedVariables.size() > 1 && mergedVariables.size() == mergedAttributeNamesOfDiff.size() && a2 != null && a2.getClassName().equals(diff.getNextClassName())) {
+					MergeAttributeRefactoring ref = new MergeAttributeRefactoring(mergedAttributes, a2, diff.getOriginalClassName(), diff.getNextClassName(), set);
+					if(!refactorings.contains(ref)) {
+						refactorings.add(ref);
+						Set<Refactoring> conflictingRefactorings = attributeRenamed(mergedVariables, a2.getVariableDeclaration(), refactorings);
+						if(!conflictingRefactorings.isEmpty()) {
+							refactorings.removeAll(conflictingRefactorings);
+						}
+						//the declarations of all merged attributes are matched with the declaration of the new attribute, i.e., use_mmap, use_direct_io and use_mlock with load_mode in common_params
+						for(UMLAttribute mergedAttribute : mergedAttributes) {
+							UMLAttributeDiff attributeDiff = new UMLAttributeDiff(mergedAttribute, a2, diff, this);
+							if(!diff.getAttributeDiffList().contains(attributeDiff)) {
+								diff.getAttributeDiffList().add(attributeDiff);
 							}
 						}
 					}
 				}
 			}
 		}
-		Map<Pair<UMLClass, UMLClass>, Set<CandidateAttributeRefactoring>> inferredClassRenames = new LinkedHashMap<>();
+		Map<Pair<UMLClass, UMLClass>, Map<Replacement, Set<CandidateAttributeRefactoring>>> inferredClassRenames = new LinkedHashMap<>();
 		for(Replacement pattern : renameMap.keySet()) {
-			UMLClassBaseDiff diff = getUMLClassDiffWithAttribute(pattern);
+			List<UMLClassBaseDiff> diffs = getUMLClassDiffsWithAttribute(pattern);
+			UMLClassBaseDiff diff = diffs.isEmpty() ? null : diffs.get(0);
 			Set<CandidateAttributeRefactoring> set = renameMap.get(pattern);
 			if(diff == null) {
 				Set<UMLClass> removedClassesWithAttribute = getRemovedUMLClassWithAttribute(pattern.getBefore());
 				Set<UMLClass> addedClassesWithAttribute = getAddedUMLClassWithAttribute(pattern.getAfter());
 				if(removedClassesWithAttribute.size() == 1 && addedClassesWithAttribute.size() == 1) {
 					Pair<UMLClass, UMLClass> pair = Pair.of(removedClassesWithAttribute.iterator().next(), addedClassesWithAttribute.iterator().next());
-					if(inferredClassRenames.containsKey(pair)) {
-						inferredClassRenames.get(pair).addAll(set);
-					}
-					else {
-						Set<CandidateAttributeRefactoring> newSet = new LinkedHashSet<>(set);
-						inferredClassRenames.put(pair, newSet);
-					}
+					inferredClassRenames
+						.computeIfAbsent(pair, k -> new LinkedHashMap<>())
+						.computeIfAbsent(pattern, k -> new LinkedHashSet<>())
+						.addAll(set);
 				}
 			}
 			String before = new String(pattern.getBefore());
@@ -4351,210 +5231,215 @@ public class UMLModelDiff {
 				before = before.substring(before.lastIndexOf(".") + 1, before.length());
 				after = after.substring(after.lastIndexOf(".") + 1, after.length());
 			}
-			for(CandidateAttributeRefactoring candidate : set) {
-				if(candidate.getOriginalVariableDeclaration() == null && candidate.getRenamedVariableDeclaration() == null) {
-					if(diff != null) {
-						UMLAttribute a1 = diff.findAttributeInOriginalClass(before);
-						UMLAttribute a2 = diff.findAttributeInNextClass(after);
-						if(!diff.getOriginalClass().containsAttributeWithName(after) &&
-								!diff.getNextClass().containsAttributeWithName(before) &&
-								!attributeMerged(a1, a2, refactorings) &&
-								!overriddenAttributeRemovedFromSuperclass(diff, a1, a2)) {
-							if(innerClassMoveDiffList.contains(diff)) {
-								if(a1 instanceof UMLEnumConstant && a2 instanceof UMLEnumConstant) {
-									UMLEnumConstantDiff enumConstantDiff = new UMLEnumConstantDiff((UMLEnumConstant)a1, (UMLEnumConstant)a2, diff, this);
-									if(!diff.getEnumConstantDiffList().contains(enumConstantDiff)) {
-										diff.getEnumConstantDiffList().add(enumConstantDiff);
-									}
-									Set<Refactoring> enumConstantDiffRefactorings = enumConstantDiff.getRefactorings(set);
-									if(!refactorings.containsAll(enumConstantDiffRefactorings)) {
-										refactorings.addAll(enumConstantDiffRefactorings);
-										break;//it's not necessary to repeat the same process for all candidates in the set
-									}
-								}
-								else {
-									UMLAttributeDiff attributeDiff = new UMLAttributeDiff(a1, a2, diff, this);
-									if(!diff.getAttributeDiffList().contains(attributeDiff)) {
-										diff.getAttributeDiffList().add(attributeDiff);
-									}
-									Set<Refactoring> attributeDiffRefactorings = attributeDiff.getRefactorings(set);
-									if(!refactorings.containsAll(attributeDiffRefactorings)) {
-										refactorings.addAll(attributeDiffRefactorings);
-										break;//it's not necessary to repeat the same process for all candidates in the set
-									}
-								}
-							}
-							else {
-								if(a1 instanceof UMLEnumConstant && a2 instanceof UMLEnumConstant) {
-									UMLEnumConstantDiff enumConstantDiff = new UMLEnumConstantDiff((UMLEnumConstant)a1, (UMLEnumConstant)a2, diff, this);
-									if(!diff.getEnumConstantDiffList().contains(enumConstantDiff)) {
-										diff.getEnumConstantDiffList().add(enumConstantDiff);
-									}
-									Set<Refactoring> enumConstantDiffRefactorings = enumConstantDiff.getRefactorings(set);
-									if(!refactorings.containsAll(enumConstantDiffRefactorings)) {
-										Set<Refactoring> conflictingRefactorings = movedAttributeRenamed(a1.getVariableDeclaration(), a2.getVariableDeclaration(), refactorings);
-										if(!conflictingRefactorings.isEmpty()) {
-											Set<AbstractCodeMapping> conflictingReferences = new LinkedHashSet<>();
-											Set<Replacement> conflictingReplacements = new LinkedHashSet<>();
-											ReferenceBasedRefactoring conflictingRefactoring = null;
-											for(Refactoring r : conflictingRefactorings) {
-												if(r instanceof ReferenceBasedRefactoring) {
-													conflictingRefactoring = (ReferenceBasedRefactoring)r;
-													Set<AbstractCodeMapping> references = conflictingRefactoring.getReferences();
-													conflictingReferences.addAll(references);
-													for(AbstractCodeMapping mapping : references) {
-														conflictingReplacements.addAll(mapping.getReplacements());
-													}
-												}
-											}
-											Set<AbstractCodeMapping> references = new LinkedHashSet<>();
-											Set<Replacement> replacements = new LinkedHashSet<>();
-											for(Refactoring r : enumConstantDiffRefactorings) {
-												if(r instanceof ReferenceBasedRefactoring) {
-													Set<AbstractCodeMapping> references2 = ((ReferenceBasedRefactoring)r).getReferences();
-													references.addAll(references2);
-													for(AbstractCodeMapping mapping : references2) {
-														replacements.addAll(mapping.getReplacements());
-													}
-												}
-											}
-											if(references.size() > conflictingReferences.size()) {
-												refactorings.removeAll(conflictingRefactorings);
-												if(conflictingRefactoring != null && conflictingRefactoring instanceof RenameAttributeRefactoring) {
-													UMLAttribute removed = ((RenameAttributeRefactoring)conflictingRefactoring).getOriginalAttribute();
-													UMLAttribute added = ((RenameAttributeRefactoring)conflictingRefactoring).getRenamedAttribute();
-													for(UMLEnumConstantDiff d : new ArrayList<>(diff.getEnumConstantDiffList())) {
-														if(d.getRemovedEnumConstant().equals(removed) && d.getAddedEnumConstant().equals(added)) {
-															diff.getEnumConstantDiffList().remove(d);
-														}
-													}
-												}
-											}
-											else if(references.size() == conflictingReferences.size() && replacements.size() < conflictingReplacements.size()) {
-												refactorings.removeAll(conflictingRefactorings);
-												if(conflictingRefactoring != null && conflictingRefactoring instanceof RenameAttributeRefactoring) {
-													UMLAttribute removed = ((RenameAttributeRefactoring)conflictingRefactoring).getOriginalAttribute();
-													UMLAttribute added = ((RenameAttributeRefactoring)conflictingRefactoring).getRenamedAttribute();
-													for(UMLEnumConstantDiff d : new ArrayList<>(diff.getEnumConstantDiffList())) {
-														if(d.getRemovedEnumConstant().equals(removed) && d.getAddedEnumConstant().equals(added)) {
-															diff.getEnumConstantDiffList().remove(d);
-														}
-													}
-												}
-											}
+			//each class diff with both attributes gets only the evidence found in it, and the first one also the evidence that cannot be attributed
+			for(Map.Entry<UMLClassBaseDiff, Set<CandidateAttributeRefactoring>> classEvidence : attributeRenameEvidence(diffs, set).entrySet()) {
+				diff = classEvidence.getKey();
+				set = classEvidence.getValue();
+				for(CandidateAttributeRefactoring candidate : set) {
+					if(candidate.getOriginalVariableDeclaration() == null && candidate.getRenamedVariableDeclaration() == null) {
+						if(diff != null) {
+							UMLAttribute a1 = diff.findAttributeInOriginalClass(before);
+							UMLAttribute a2 = diff.findAttributeInNextClass(after);
+							if(!diff.getOriginalClass().containsAttributeWithName(after) &&
+									!diff.getNextClass().containsAttributeWithName(before) &&
+									!attributeMerged(a1, a2, refactorings) &&
+									!overriddenAttributeRemovedFromSuperclass(diff, a1, a2)) {
+								if(innerClassMoveDiffList.contains(diff)) {
+									if(a1 instanceof UMLEnumConstant && a2 instanceof UMLEnumConstant) {
+										UMLEnumConstantDiff enumConstantDiff = new UMLEnumConstantDiff((UMLEnumConstant)a1, (UMLEnumConstant)a2, diff, this);
+										if(!diff.getEnumConstantDiffList().contains(enumConstantDiff)) {
+											diff.getEnumConstantDiffList().add(enumConstantDiff);
 										}
-										refactorings.addAll(enumConstantDiffRefactorings);
-										break;//it's not necessary to repeat the same process for all candidates in the set
+										Set<Refactoring> enumConstantDiffRefactorings = enumConstantDiff.getRefactorings(set);
+										if(!refactorings.containsAll(enumConstantDiffRefactorings)) {
+											refactorings.addAll(enumConstantDiffRefactorings);
+											break;//it's not necessary to repeat the same process for all candidates in the set
+										}
+									}
+									else {
+										UMLAttributeDiff attributeDiff = new UMLAttributeDiff(a1, a2, diff, this);
+										if(!diff.getAttributeDiffList().contains(attributeDiff)) {
+											diff.getAttributeDiffList().add(attributeDiff);
+										}
+										Set<Refactoring> attributeDiffRefactorings = attributeDiff.getRefactorings(set);
+										if(!refactorings.containsAll(attributeDiffRefactorings)) {
+											refactorings.addAll(attributeDiffRefactorings);
+											break;//it's not necessary to repeat the same process for all candidates in the set
+										}
 									}
 								}
 								else {
-									UMLAttributeDiff attributeDiff = new UMLAttributeDiff(a1, a2, diff, this);
-									if(!movedAttributeDiffList.contains(attributeDiff) && !a1.getClassName().equals(a2.getClassName())) {
-										movedAttributeDiffList.add(attributeDiff);
+									if(a1 instanceof UMLEnumConstant && a2 instanceof UMLEnumConstant) {
+										UMLEnumConstantDiff enumConstantDiff = new UMLEnumConstantDiff((UMLEnumConstant)a1, (UMLEnumConstant)a2, diff, this);
+										if(!diff.getEnumConstantDiffList().contains(enumConstantDiff)) {
+											diff.getEnumConstantDiffList().add(enumConstantDiff);
+										}
+										Set<Refactoring> enumConstantDiffRefactorings = enumConstantDiff.getRefactorings(set);
+										if(!refactorings.containsAll(enumConstantDiffRefactorings)) {
+											Set<Refactoring> conflictingRefactorings = movedAttributeRenamed(a1.getVariableDeclaration(), a2.getVariableDeclaration(), refactorings);
+											if(!conflictingRefactorings.isEmpty()) {
+												Set<AbstractCodeMapping> conflictingReferences = new LinkedHashSet<>();
+												Set<Replacement> conflictingReplacements = new LinkedHashSet<>();
+												ReferenceBasedRefactoring conflictingRefactoring = null;
+												for(Refactoring r : conflictingRefactorings) {
+													if(r instanceof ReferenceBasedRefactoring) {
+														conflictingRefactoring = (ReferenceBasedRefactoring)r;
+														Set<AbstractCodeMapping> references = conflictingRefactoring.getReferences();
+														conflictingReferences.addAll(references);
+														for(AbstractCodeMapping mapping : references) {
+															conflictingReplacements.addAll(mapping.getReplacements());
+														}
+													}
+												}
+												Set<AbstractCodeMapping> references = new LinkedHashSet<>();
+												Set<Replacement> replacements = new LinkedHashSet<>();
+												for(Refactoring r : enumConstantDiffRefactorings) {
+													if(r instanceof ReferenceBasedRefactoring) {
+														Set<AbstractCodeMapping> references2 = ((ReferenceBasedRefactoring)r).getReferences();
+														references.addAll(references2);
+														for(AbstractCodeMapping mapping : references2) {
+															replacements.addAll(mapping.getReplacements());
+														}
+													}
+												}
+												if(references.size() > conflictingReferences.size()) {
+													refactorings.removeAll(conflictingRefactorings);
+													if(conflictingRefactoring != null && conflictingRefactoring instanceof RenameAttributeRefactoring) {
+														UMLAttribute removed = ((RenameAttributeRefactoring)conflictingRefactoring).getOriginalAttribute();
+														UMLAttribute added = ((RenameAttributeRefactoring)conflictingRefactoring).getRenamedAttribute();
+														for(UMLEnumConstantDiff d : new ArrayList<>(diff.getEnumConstantDiffList())) {
+															if(d.getRemovedEnumConstant().equals(removed) && d.getAddedEnumConstant().equals(added)) {
+																diff.getEnumConstantDiffList().remove(d);
+															}
+														}
+													}
+												}
+												else if(references.size() == conflictingReferences.size() && replacements.size() < conflictingReplacements.size()) {
+													refactorings.removeAll(conflictingRefactorings);
+													if(conflictingRefactoring != null && conflictingRefactoring instanceof RenameAttributeRefactoring) {
+														UMLAttribute removed = ((RenameAttributeRefactoring)conflictingRefactoring).getOriginalAttribute();
+														UMLAttribute added = ((RenameAttributeRefactoring)conflictingRefactoring).getRenamedAttribute();
+														for(UMLEnumConstantDiff d : new ArrayList<>(diff.getEnumConstantDiffList())) {
+															if(d.getRemovedEnumConstant().equals(removed) && d.getAddedEnumConstant().equals(added)) {
+																diff.getEnumConstantDiffList().remove(d);
+															}
+														}
+													}
+												}
+											}
+											refactorings.addAll(enumConstantDiffRefactorings);
+											break;//it's not necessary to repeat the same process for all candidates in the set
+										}
 									}
-									if(a1.getClassName().equals(a2.getClassName()) && diff.getOriginalClassName().equals(a1.getClassName()) &&
-											!diff.getAttributeDiffList().contains(attributeDiff)) {
-										diff.getAttributeDiffList().add(attributeDiff);
-									}
-									Set<Refactoring> attributeDiffRefactorings = attributeDiff.getRefactorings(set);
-									if(!refactorings.containsAll(attributeDiffRefactorings)) {
-										refactorings.addAll(attributeDiffRefactorings);
-										break;//it's not necessary to repeat the same process for all candidates in the set
+									else {
+										UMLAttributeDiff attributeDiff = new UMLAttributeDiff(a1, a2, diff, this);
+										if(!movedAttributeDiffList.contains(attributeDiff) && !a1.getClassName().equals(a2.getClassName())) {
+											movedAttributeDiffList.add(attributeDiff);
+										}
+										if(a1.getClassName().equals(a2.getClassName()) && diff.getOriginalClassName().equals(a1.getClassName()) &&
+												!diff.getAttributeDiffList().contains(attributeDiff)) {
+											diff.getAttributeDiffList().add(attributeDiff);
+										}
+										Set<Refactoring> attributeDiffRefactorings = attributeDiff.getRefactorings(set);
+										if(!refactorings.containsAll(attributeDiffRefactorings)) {
+											refactorings.addAll(attributeDiffRefactorings);
+											break;//it's not necessary to repeat the same process for all candidates in the set
+										}
 									}
 								}
 							}
 						}
 					}
-				}
-				else if(candidate.getOriginalVariableDeclaration() != null) {
-					List<UMLClassBaseDiff> diffs1 = getUMLClassDiffWithExistingAttributeAfter(pattern);
-					List<UMLClassBaseDiff> diffs2 = getUMLClassDiffWithNewAttributeAfter(pattern);
-					if(!diffs1.isEmpty()) {
-						UMLClassBaseDiff diff1 = diffs1.get(0);
-						UMLClassBaseDiff originalClassDiff = null;
-						if(candidate.getOriginalAttribute() != null) {
-							originalClassDiff = getUMLClassDiff(candidate.getOriginalAttribute().getClassName()); 
-						}
-						else {
-							originalClassDiff = getUMLClassDiff(candidate.getOperationBefore().getClassName());
-						}
-						if(diffs1.size() > 1 && originalClassDiff != null) {
-							for(UMLClassBaseDiff classDiff : diffs1) {
-								if(isSubclassOf(originalClassDiff.nextClass.getName(), classDiff.nextClass.getName())) {
-									diff1 = classDiff;
-									break;
+					else if(candidate.getOriginalVariableDeclaration() != null) {
+						List<UMLClassBaseDiff> diffs1 = getUMLClassDiffWithExistingAttributeAfter(pattern);
+						List<UMLClassBaseDiff> diffs2 = getUMLClassDiffWithNewAttributeAfter(pattern);
+						if(!diffs1.isEmpty()) {
+							UMLClassBaseDiff diff1 = diffs1.get(0);
+							UMLClassBaseDiff originalClassDiff = null;
+							if(candidate.getOriginalAttribute() != null) {
+								originalClassDiff = getUMLClassDiff(candidate.getOriginalAttribute().getClassName()); 
+							}
+							else {
+								originalClassDiff = getUMLClassDiff(candidate.getOperationBefore().getClassName());
+							}
+							if(diffs1.size() > 1 && originalClassDiff != null) {
+								for(UMLClassBaseDiff classDiff : diffs1) {
+									if(isSubclassOf(originalClassDiff.nextClass.getName(), classDiff.nextClass.getName())) {
+										diff1 = classDiff;
+										break;
+									}
 								}
 							}
-						}
-						UMLAttribute a2 = diff1.findAttributeInNextClass(after);
-						if(a2 != null) {
-							if(candidate.getOriginalVariableDeclaration().isAttribute()) {
-								if(originalClassDiff != null && originalClassDiff.removedAttributes.contains(candidate.getOriginalAttribute())) {
-									ReplaceAttributeRefactoring ref = new ReplaceAttributeRefactoring(candidate.getOriginalAttribute(), a2, set);
+							UMLAttribute a2 = diff1.findAttributeInNextClass(after);
+							if(a2 != null) {
+								if(candidate.getOriginalVariableDeclaration().isAttribute()) {
+									if(originalClassDiff != null && originalClassDiff.removedAttributes.contains(candidate.getOriginalAttribute())) {
+										ReplaceAttributeRefactoring ref = new ReplaceAttributeRefactoring(candidate.getOriginalAttribute(), a2, set);
+										if(!refactorings.contains(ref)) {
+											refactorings.add(ref);
+											break;//it's not necessary to repeat the same process for all candidates in the set
+										}
+									}
+								}
+								else {
+									RenameVariableRefactoring ref = new RenameVariableRefactoring(candidate.getOriginalVariableDeclaration(), a2.getVariableDeclaration(), candidate.getOperationBefore(), candidate.getOperationAfter(), candidate.getReferences(), false);
 									if(!refactorings.contains(ref)) {
 										refactorings.add(ref);
 										break;//it's not necessary to repeat the same process for all candidates in the set
 									}
 								}
 							}
+						}
+						else if(!diffs2.isEmpty()) {
+							UMLClassBaseDiff diff2 = diffs2.get(0);
+							UMLClassBaseDiff originalClassDiff = null;
+							if(candidate.getOriginalAttribute() != null) {
+								originalClassDiff = getUMLClassDiff(candidate.getOriginalAttribute().getClassName()); 
+							}
 							else {
-								RenameVariableRefactoring ref = new RenameVariableRefactoring(candidate.getOriginalVariableDeclaration(), a2.getVariableDeclaration(), candidate.getOperationBefore(), candidate.getOperationAfter(), candidate.getReferences(), false);
-								if(!refactorings.contains(ref)) {
-									refactorings.add(ref);
-									break;//it's not necessary to repeat the same process for all candidates in the set
+								originalClassDiff = getUMLClassDiff(candidate.getOperationBefore().getClassName());
+							}
+							if(diffs2.size() > 1 && originalClassDiff != null) {
+								for(UMLClassBaseDiff classDiff : diffs2) {
+									if(isSubclassOf(originalClassDiff.nextClass.getName(), classDiff.nextClass.getName())) {
+										diff2 = classDiff;
+										break;
+									}
 								}
 							}
-						}
-					}
-					else if(!diffs2.isEmpty()) {
-						UMLClassBaseDiff diff2 = diffs2.get(0);
-						UMLClassBaseDiff originalClassDiff = null;
-						if(candidate.getOriginalAttribute() != null) {
-							originalClassDiff = getUMLClassDiff(candidate.getOriginalAttribute().getClassName()); 
-						}
-						else {
-							originalClassDiff = getUMLClassDiff(candidate.getOperationBefore().getClassName());
-						}
-						if(diffs2.size() > 1 && originalClassDiff != null) {
-							for(UMLClassBaseDiff classDiff : diffs2) {
-								if(isSubclassOf(originalClassDiff.nextClass.getName(), classDiff.nextClass.getName())) {
-									diff2 = classDiff;
-									break;
+							UMLAttribute a2 = diff2.findAttributeInNextClass(after);
+							if(a2 != null) {
+								if(candidate.getOriginalVariableDeclaration().isAttribute()) {
+									if(originalClassDiff != null && originalClassDiff.removedAttributes.contains(candidate.getOriginalAttribute())) {
+										UMLAttributeDiff attributeDiff = new UMLAttributeDiff(candidate.getOriginalAttribute(), a2, diff2, this);
+										if(!movedAttributeDiffList.contains(attributeDiff)) {
+											movedAttributeDiffList.add(attributeDiff);
+										}
+										Refactoring ref = null;
+										if(isSubclassOf(candidate.getOriginalAttribute().getClassName(), a2.getClassName())) {
+											ref = new PullUpAttributeRefactoring(attributeDiff);
+										}
+										else if(isSubclassOf(a2.getClassName(), candidate.getOriginalAttribute().getClassName())) {
+											ref = new PushDownAttributeRefactoring(attributeDiff);
+										}
+										else if(candidate.getOriginalAttribute().getName().equals(a2.getName())) {
+											ref = new MoveAttributeRefactoring(attributeDiff);
+										}
+										else {
+											ref = new MoveAndRenameAttributeRefactoring(attributeDiff, set);
+										}
+										if(ref != null && !refactorings.contains(ref)) {
+											refactorings.add(ref);
+											break;//it's not necessary to repeat the same process for all candidates in the set
+										}
+									}
 								}
-							}
-						}
-						UMLAttribute a2 = diff2.findAttributeInNextClass(after);
-						if(a2 != null) {
-							if(candidate.getOriginalVariableDeclaration().isAttribute()) {
-								if(originalClassDiff != null && originalClassDiff.removedAttributes.contains(candidate.getOriginalAttribute())) {
-									UMLAttributeDiff attributeDiff = new UMLAttributeDiff(candidate.getOriginalAttribute(), a2, diff2, this);
-									if(!movedAttributeDiffList.contains(attributeDiff)) {
-										movedAttributeDiffList.add(attributeDiff);
-									}
-									Refactoring ref = null;
-									if(isSubclassOf(candidate.getOriginalAttribute().getClassName(), a2.getClassName())) {
-										ref = new PullUpAttributeRefactoring(attributeDiff);
-									}
-									else if(isSubclassOf(a2.getClassName(), candidate.getOriginalAttribute().getClassName())) {
-										ref = new PushDownAttributeRefactoring(attributeDiff);
-									}
-									else if(candidate.getOriginalAttribute().getName().equals(a2.getName())) {
-										ref = new MoveAttributeRefactoring(attributeDiff);
-									}
-									else {
-										ref = new MoveAndRenameAttributeRefactoring(attributeDiff, set);
-									}
-									if(ref != null && !refactorings.contains(ref)) {
+								else {
+									RenameVariableRefactoring ref = new RenameVariableRefactoring(candidate.getOriginalVariableDeclaration(), a2.getVariableDeclaration(), candidate.getOperationBefore(), candidate.getOperationAfter(), candidate.getReferences(), false);
+									if(!refactorings.contains(ref)) {
 										refactorings.add(ref);
 										break;//it's not necessary to repeat the same process for all candidates in the set
 									}
-								}
-							}
-							else {
-								RenameVariableRefactoring ref = new RenameVariableRefactoring(candidate.getOriginalVariableDeclaration(), a2.getVariableDeclaration(), candidate.getOperationBefore(), candidate.getOperationAfter(), candidate.getReferences(), false);
-								if(!refactorings.contains(ref)) {
-									refactorings.add(ref);
-									break;//it's not necessary to repeat the same process for all candidates in the set
 								}
 							}
 						}
@@ -4566,12 +5451,16 @@ public class UMLModelDiff {
 			for(Pair<UMLClass, UMLClass> pair : inferredClassRenames.keySet()) {
 				UMLClass parentClass = pair.getLeft();
 				UMLClass childClass = pair.getRight();
-				Set<CandidateAttributeRefactoring> set = inferredClassRenames.get(pair);
-				if(set.size() > 1) {
+				Map<Replacement, Set<CandidateAttributeRefactoring>> patternCandidates = inferredClassRenames.get(pair);
+				int candidateCount = 0;
+				for(Set<CandidateAttributeRefactoring> candidates : patternCandidates.values()) {
+					candidateCount += candidates.size();
+				}
+				if(candidateCount > 1) {
 					if(!parentClass.getNonQualifiedName().equals(childClass.getNonQualifiedName())) {
 						int totalOperations = parentClass.getOperations().size() + childClass.getOperations().size();
 						int totalAttributes = parentClass.getAttributes().size() + childClass.getAttributes().size();
-						MatchResult matchResult = new MatchResult(0, set.size(), 0, 0, totalOperations, totalAttributes, 0, 0, true);
+						MatchResult matchResult = new MatchResult(0, candidateCount, 0, 0, totalOperations, totalAttributes, 0, 0, true);
 						UMLClassRenameDiff renameDiff = new UMLClassRenameDiff(parentClass, childClass, this, matchResult);
 						renameDiff.process();
 						refactorings.addAll(renameDiff.getRefactorings());
@@ -4584,30 +5473,7 @@ public class UMLModelDiff {
 						refactorings.add(refactoring);
 						removedClasses.remove(parentClass);
 						addedClasses.remove(childClass);
-						for(CandidateAttributeRefactoring candidate : set) {
-							UMLAttribute a1 = parentClass.attributeWithName(candidate.getOriginalVariableName());
-							UMLAttribute a2 = childClass.attributeWithName(candidate.getRenamedVariableName());
-							if(a1 instanceof UMLEnumConstant && a2 instanceof UMLEnumConstant) {
-								UMLEnumConstantDiff enumConstantDiff = new UMLEnumConstantDiff((UMLEnumConstant)a1, (UMLEnumConstant)a2, renameDiff, this);
-								if(!renameDiff.getEnumConstantDiffList().contains(enumConstantDiff)) {
-									renameDiff.getEnumConstantDiffList().add(enumConstantDiff);
-								}
-								Set<Refactoring> enumConstantDiffRefactorings = enumConstantDiff.getRefactorings(set);
-								if(!refactorings.containsAll(enumConstantDiffRefactorings)) {
-									refactorings.addAll(enumConstantDiffRefactorings);
-								}
-							}
-							else {
-								UMLAttributeDiff attributeDiff = new UMLAttributeDiff(a1, a2, renameDiff, this);
-								if(!renameDiff.getAttributeDiffList().contains(attributeDiff)) {
-									renameDiff.getAttributeDiffList().add(attributeDiff);
-								}
-								Set<Refactoring> attributeDiffRefactorings = attributeDiff.getRefactorings(set);
-								if(!refactorings.containsAll(attributeDiffRefactorings)) {
-									refactorings.addAll(attributeDiffRefactorings);
-								}
-							}
-						}
+						processInferredClassRenameCandidates(parentClass, childClass, renameDiff, patternCandidates);
 						//eliminate inner classes being reported as moved
 						List<MoveClassRefactoring> toBeRemoved = new ArrayList<MoveClassRefactoring>();
 						for(Refactoring r : refactorings) {
@@ -4624,7 +5490,7 @@ public class UMLModelDiff {
 					else {
 						int totalOperations = parentClass.getOperations().size() + childClass.getOperations().size();
 						int totalAttributes = parentClass.getAttributes().size() + childClass.getAttributes().size();
-						MatchResult matchResult = new MatchResult(0, set.size(), 0, 0, totalOperations, totalAttributes, 0, 0, true);
+						MatchResult matchResult = new MatchResult(0, candidateCount, 0, 0, totalOperations, totalAttributes, 0, 0, true);
 						UMLClassMoveDiff moveDiff = new UMLClassMoveDiff(parentClass, childClass, this, matchResult);
 						moveDiff.process();
 						refactorings.addAll(moveDiff.getRefactorings());
@@ -4637,30 +5503,7 @@ public class UMLModelDiff {
 						}
 						removedClasses.remove(parentClass);
 						addedClasses.remove(childClass);
-						for(CandidateAttributeRefactoring candidate : set) {
-							UMLAttribute a1 = parentClass.attributeWithName(candidate.getOriginalVariableName());
-							UMLAttribute a2 = childClass.attributeWithName(candidate.getRenamedVariableName());
-							if(a1 instanceof UMLEnumConstant && a2 instanceof UMLEnumConstant) {
-								UMLEnumConstantDiff enumConstantDiff = new UMLEnumConstantDiff((UMLEnumConstant)a1, (UMLEnumConstant)a2, moveDiff, this);
-								if(!moveDiff.getEnumConstantDiffList().contains(enumConstantDiff)) {
-									moveDiff.getEnumConstantDiffList().add(enumConstantDiff);
-								}
-								Set<Refactoring> enumConstantDiffRefactorings = enumConstantDiff.getRefactorings(set);
-								if(!refactorings.containsAll(enumConstantDiffRefactorings)) {
-									refactorings.addAll(enumConstantDiffRefactorings);
-								}
-							}
-							else {
-								UMLAttributeDiff attributeDiff = new UMLAttributeDiff(a1, a2, moveDiff, this);
-								if(!moveDiff.getAttributeDiffList().contains(attributeDiff)) {
-									moveDiff.getAttributeDiffList().add(attributeDiff);
-								}
-								Set<Refactoring> attributeDiffRefactorings = attributeDiff.getRefactorings(set);
-								if(!refactorings.containsAll(attributeDiffRefactorings)) {
-									refactorings.addAll(attributeDiffRefactorings);
-								}
-							}
-						}
+						processInferredClassRenameCandidates(parentClass, childClass, moveDiff, patternCandidates);
 						//eliminate inner classes being reported as moved
 						List<MoveClassRefactoring> toBeRemoved = new ArrayList<MoveClassRefactoring>();
 						for(Refactoring r : refactorings) {
@@ -4677,6 +5520,8 @@ public class UMLModelDiff {
 				}
 			}
 		}
+		refactorings.addAll(identifyTypeAliasRefactorings());
+		identifyExtractTypeAliasRefactorings();
 		refactorings.addAll(identifyExtractSuperclassRefactorings());
 		refactorings.addAll(identifyCollapseHierarchyRefactorings());
 		refactorings.addAll(identifyExtractClassRefactorings(commonClassDiffList));
@@ -4705,6 +5550,10 @@ public class UMLModelDiff {
 		List<UMLOperation> operationsInRemovedClasses = getOperationsInRemovedClasses();
 		if(operationsInRemovedClasses.size() <= MAXIMUM_NUMBER_OF_COMPARED_METHODS) {
 			checkForMovedAndInlinedOperations(getOperationBodyMappersInCommonClasses(), operationsInRemovedClasses);
+			//the operations of a removed class inlined into a moved or renamed class, i.e., the constructor of the removed superclass Scheduler inlined into the constructor of MuteScheduler,
+			//moved from MuteScheduler.js to MuteScheduler.ts (yuudachi e00f37b6), and train(mini_batch) of the removed NatrueQNetwork inlined into train_qnet() of NatureDQNAgent,
+			//renamed from DeepQNetwork (texar f5a2b259)
+			checkForMovedAndInlinedOperations(getOperationBodyMappersInMovedAndRenamedClasses(), operationsInRemovedClasses);
 		}
 		checkForExtractedOperationsWithinMovedAndInlinedOperations();
 		List<UMLOperation> allOperationsInAddedClasses = getOperationsInAddedClasses();
@@ -4747,6 +5596,7 @@ public class UMLModelDiff {
 		}
 		checkForMovedCodeBetweenTestFixtures();
 		checkForMovedCodeWithoutCalls();
+		checkForMovedCodeFromRemovedModules();
 		List<MoveAttributeRefactoring> moveAttributeRefactorings = new ArrayList<MoveAttributeRefactoring>();
 		moveAttributeRefactorings.addAll(checkForAttributeMovesBetweenCommonClasses(renameMap, refactorings));
 		moveAttributeRefactorings.addAll(checkForAttributeMovesIncludingAddedClasses(renameMap, refactorings));
@@ -4778,6 +5628,7 @@ public class UMLModelDiff {
 			}
 		}
 		refactorings.addAll(this.refactorings);
+		refactorings.addAll(identifyExtractTypeAliasFromTypeDeclarations(refactorings));
 		Set<Refactoring> packageRefactorings = filterPackageRefactorings(refactorings);
 		Map<Pair<UMLOperation, UMLOperation>, Set<MethodInvocationReplacement>> map = new LinkedHashMap<Pair<UMLOperation, UMLOperation>, Set<MethodInvocationReplacement>>();
 		for(UMLClassDiff classDiff : commonClassDiffList) {
@@ -4834,7 +5685,7 @@ public class UMLModelDiff {
 				MoveAttributeRefactoring move = (MoveAttributeRefactoring)r;
 				UMLAbstractClass parentClass = findClassInParentModel(move.getOriginalAttribute().getClassName());
 				UMLAbstractClass childClass = findClassInChildModel(move.getMovedAttribute().getClassName());
-				if(!removedClasses.contains(parentClass) && addedClasses.contains(childClass)) {
+				if(parentClass != null && childClass != null && !removedClasses.contains(parentClass) && addedClasses.contains(childClass)) {
 					Pair<UMLAbstractClass, UMLAbstractClass> pair = Pair.of(parentClass, childClass);
 					if(extractedClassPairsBasedOnMovedAttributes.containsKey(pair)) {
 						extractedClassPairsBasedOnMovedAttributes.get(pair).add(move);
@@ -4851,7 +5702,7 @@ public class UMLModelDiff {
 				bodyMapper = extract.getBodyMapper();
 				UMLAbstractClass parentClass = findClassInParentModel(extract.getSourceOperationBeforeExtraction().getClassName());
 				UMLAbstractClass childClass = findClassInChildModel(extract.getExtractedOperation().getClassName());
-				if(!removedClasses.contains(parentClass) && addedClasses.contains(childClass)) {
+				if(parentClass != null && childClass != null && !removedClasses.contains(parentClass) && addedClasses.contains(childClass)) {
 					Pair<UMLAbstractClass, UMLAbstractClass> pair = Pair.of(parentClass, childClass);
 					if(extractedClassPairsBasedOnMovedMethods.containsKey(pair)) {
 						extractedClassPairsBasedOnMovedMethods.get(pair).add(extract);
@@ -4914,7 +5765,8 @@ public class UMLModelDiff {
 							MatchResult matchResult = new MatchResult(refs.size(), 0, 0, 0, totalOperations, totalAttributes, 0, 0, true);
 							UMLClassRenameDiff renameDiff = new UMLClassRenameDiff((UMLClass)parentClass, (UMLClass)childClass, this, matchResult);
 							renameDiff.process();
-							refactorings.addAll(renameDiff.getRefactorings());
+							List<Refactoring> renameDiffRefactorings = renameDiff.getRefactorings();
+							refactorings.addAll(renameDiffRefactorings);
 							classRenameDiffList.add(renameDiff);
 							Refactoring refactoring = null;
 							if(renameDiff.samePackage())
@@ -4932,7 +5784,10 @@ public class UMLModelDiff {
 								}
 								refactorings.remove(moveRef);
 							}
-							refactorings.removeAll(movesOfOperationsMatchedInClassDiff(renameDiff, refactorings));
+							Set<Refactoring> movesMatchedInClassDiff = movesOfOperationsMatchedInClassDiff(renameDiff, refactorings);
+							refactorings.removeAll(movesMatchedInClassDiff);
+							removeParameterizedTestsOfMoves(refs, renameDiffRefactorings);
+							removeParameterizedTestsOfMoves(movesMatchedInClassDiff, renameDiffRefactorings);
 							//eliminate inner classes being reported as moved
 							List<MoveClassRefactoring> toBeRemoved = new ArrayList<MoveClassRefactoring>();
 							for(Refactoring r : refactorings) {
@@ -4952,7 +5807,8 @@ public class UMLModelDiff {
 							MatchResult matchResult = new MatchResult(refs.size(), 0, 0, 0, totalOperations, totalAttributes, 0, 0, true);
 							UMLClassMoveDiff moveDiff = new UMLClassMoveDiff((UMLClass)parentClass, (UMLClass)childClass, this, matchResult);
 							moveDiff.process();
-							refactorings.addAll(moveDiff.getRefactorings());
+							List<Refactoring> moveDiffRefactorings = moveDiff.getRefactorings();
+							refactorings.addAll(moveDiffRefactorings);
 							classMoveDiffList.add(moveDiff);
 							Refactoring refactoring = new MoveClassRefactoring(moveDiff.getOriginalClass(), moveDiff.getMovedClass());
 							refactorings.add(refactoring);
@@ -4989,6 +5845,8 @@ public class UMLModelDiff {
 								}
 							}
 							this.refactorings.removeAll(toBeRemoved);
+							removeParameterizedTestsOfMoves(refs, moveDiffRefactorings);
+							removeParameterizedTestsOfMoves(toBeRemoved, moveDiffRefactorings);
 						}
 					}
 				}
@@ -5162,6 +6020,36 @@ public class UMLModelDiff {
 		removeFalseMappingsOfExtractedAndInlinedCode();
 		commentsMovedBetweenElements = CommentsMovedBetweenElements.match(this, refactorings);
 		return filterOutDuplicateRefactorings(refactorings);
+	}
+
+	private void processInferredClassRenameCandidates(UMLClass parentClass, UMLClass childClass,
+			UMLClassBaseDiff classDiff, Map<Replacement, Set<CandidateAttributeRefactoring>> patternCandidates) throws RefactoringMinerTimedOutException {
+		for(Map.Entry<Replacement, Set<CandidateAttributeRefactoring>> entry : patternCandidates.entrySet()) {
+			Replacement pattern = entry.getKey();
+			Set<CandidateAttributeRefactoring> set = entry.getValue();
+			UMLAttribute a1 = parentClass.attributeWithName(pattern.getBefore());
+			UMLAttribute a2 = childClass.attributeWithName(pattern.getAfter());
+			if(a1 instanceof UMLEnumConstant && a2 instanceof UMLEnumConstant) {
+				UMLEnumConstantDiff enumConstantDiff = new UMLEnumConstantDiff((UMLEnumConstant)a1, (UMLEnumConstant)a2, classDiff, this);
+				if(!classDiff.getEnumConstantDiffList().contains(enumConstantDiff)) {
+					classDiff.getEnumConstantDiffList().add(enumConstantDiff);
+				}
+				Set<Refactoring> enumConstantDiffRefactorings = enumConstantDiff.getRefactorings(set);
+				if(!refactorings.containsAll(enumConstantDiffRefactorings)) {
+					refactorings.addAll(enumConstantDiffRefactorings);
+				}
+			}
+			else {
+				UMLAttributeDiff attributeDiff = new UMLAttributeDiff(a1, a2, classDiff, this);
+				if(!classDiff.getAttributeDiffList().contains(attributeDiff)) {
+					classDiff.getAttributeDiffList().add(attributeDiff);
+				}
+				Set<Refactoring> attributeDiffRefactorings = attributeDiff.getRefactorings(set);
+				if(!refactorings.containsAll(attributeDiffRefactorings)) {
+					refactorings.addAll(attributeDiffRefactorings);
+				}
+			}
+		}
 	}
 
 	public Set<Refactoring> getMoveRenameClassRefactorings() throws RefactoringMinerTimedOutException {
@@ -5856,6 +6744,47 @@ public class UMLModelDiff {
 		return false;
 	}
 
+	//super.m(args) calls an operation of an ancestor of the caller's class, so it cannot call the operation of another class, i.e., super.registerAttributes(resourceRegistration)
+	//in TransportResourceDefinition, which extends SimpleResourceDefinition, does not call registerAttributes(registry) of the removed SubsystemWriteAttributeHandler (infinispan 8f446b6d)
+	private boolean superCallOutsideAncestors(AbstractCall invocation, UMLOperation removedOperation, VariableDeclarationContainer caller) {
+		if(!invocation.isSuperCall() || invocation.getName().equals("super")) {
+			return false;
+		}
+		UMLAbstractClass umlClass = findClassInParentModel(caller.getClassName());
+		Set<UMLAbstractClass> visited = new HashSet<UMLAbstractClass>();
+		while(umlClass instanceof UMLClass subclass && subclass.getSuperclass() != null && visited.add(subclass)) {
+			String superclass = subclass.getSuperclass().getClassType();
+			if(looksLikeSameType(superclass, removedOperation.getClassName())) {
+				return false;
+			}
+			umlClass = findClassInParentModel(superclass);
+		}
+		return true;
+	}
+
+	//super(args) calls the constructor of the superclass of the caller's class, i.e., super(client, model, { checkRate }) in the constructor of MuteScheduler,
+	//which extends Scheduler, calls constructor(client, model, { checkRate = 5 * 60 * 1000 } = {}) of Scheduler (yuudachi e00f37b6)
+	private boolean superConstructorCall(AbstractCall invocation, UMLOperation removedOperation, VariableDeclarationContainer caller) {
+		if(!invocation.getName().equals("super") || invocation.getExpression() != null || !removedOperation.isConstructor()) {
+			return false;
+		}
+		UMLAbstractClass callerClass = findClassInParentModel(caller.getClassName());
+		if(callerClass instanceof UMLClass umlClass && umlClass.getSuperclass() != null && looksLikeSameType(umlClass.getSuperclass().getClassType(), removedOperation.getClassName())) {
+			//among overloaded constructors, the one with as many parameters as the arguments
+			UMLClass removedClass = getRemovedClass(removedOperation.getClassName());
+			int constructors = 0;
+			if(removedClass != null) {
+				for(UMLOperation operation : removedClass.getOperations()) {
+					if(operation.isConstructor()) {
+						constructors++;
+					}
+				}
+			}
+			return constructors <= 1 || invocation.arguments().size() == removedOperation.getParametersWithoutReturnType().size();
+		}
+		return false;
+	}
+
 	private void checkForMovedAndInlinedOperations(List<UMLOperationBodyMapper> mappers, List<UMLOperation> removedOperations) throws RefactoringMinerTimedOutException {
 		for(Iterator<UMLOperation> removedOperationIterator = removedOperations.iterator(); removedOperationIterator.hasNext();) {
 			UMLOperation removedOperation = removedOperationIterator.next();
@@ -5869,12 +6798,19 @@ public class UMLModelDiff {
 					continue;
 				}
 			}
+			boolean localFunction = localFunction(removedOperation);
 			for(UMLOperationBodyMapper mapper : mappers) {
+				//a local function is visible only inside the function declaring it, so a call with its name in another file calls something else,
+				//i.e., the prop setConnectionStringUrl(connectionStringUrl) of ConnectStringInput in connection-string-input.tsx, not the function setConnectionStringUrl declared inside useConnectForm in use-connect-form.ts (compass 199d4255)
+				if(localFunction && !mapper.getContainer1().getLocationInfo().getFilePath().equals(removedOperation.getLocationInfo().getFilePath())) {
+					continue;
+				}
 				if((mapper.nonMappedElementsT2() > 0 || includesReplacementInvolvingRemovedMethod(mapper.getReplacementsInvolvingMethodInvocation(), removedOperation, mapper.getContainer1(), mapper.getClassDiff())) && !mapper.containsInlineOperationRefactoring(removedOperation)) {
 					List<AbstractCall> operationInvocations = mapper.getContainer1().getAllOperationInvocations();
 					List<AbstractCall> removedOperationInvocations = new ArrayList<AbstractCall>();
 					for(AbstractCall invocation : operationInvocations) {
-						if(invocation.matchesOperation(removedOperation, mapper.getContainer1(), mapper.getClassDiff(), this)) {
+						if((invocation.matchesOperation(removedOperation, mapper.getContainer1(), mapper.getClassDiff(), this) && !superCallOutsideAncestors(invocation, removedOperation, mapper.getContainer1())) ||
+								superConstructorCall(invocation, removedOperation, mapper.getContainer1())) {
 							removedOperationInvocations.add(invocation);
 						}
 					}
@@ -6106,6 +7042,21 @@ public class UMLModelDiff {
 		return false;
 	}
 
+	//a function declared inside another function of the parent model, i.e., function setConnectionStringUrl(connectionStringUrl) inside export function useConnectForm(...)
+	private boolean localFunction(UMLOperation operation) {
+		String filePath = operation.getLocationInfo().getFilePath();
+		for(UMLClass umlClass : parentModel.getClassList()) {
+			if(umlClass.getSourceFile().equals(filePath)) {
+				for(UMLOperation enclosingOperation : umlClass.getOperations()) {
+					if(enclosingOperation.getNestedOperations().contains(operation)) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
 	private boolean alreadyMatchedRemovedOperation(UMLOperation removedOperation, UMLClassBaseDiff removedOperationClassDiff) {
 		if(!removedOperationClassDiff.getRemovedOperations().contains(removedOperation)) {
 			boolean inlineOperationFound = false;
@@ -6138,8 +7089,8 @@ public class UMLModelDiff {
 				if(r.getInvokedOperationBefore().matchesOperation(removedOperation, caller, classDiff, this)) {
 					return true;
 				}
-				String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(r.getInvokedOperationBefore().getName());
-				String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(removedOperation.getNonQualifiedClassName());
+				String[] tokens1 = LeafType.splitCamelCase(r.getInvokedOperationBefore().getName());
+				String[] tokens2 = LeafType.splitCamelCase(removedOperation.getNonQualifiedClassName());
 				int commonTokens = 0;
 				for(String token1 : tokens1) {
 					for(String token2 : tokens2) {
@@ -6218,6 +7169,26 @@ public class UMLModelDiff {
 		return moved.size();
 	}
 
+	//the returned value replaces the call of the inlined operation, so the return of an operation with a non-boolean return type cannot become a condition,
+	//i.e., return (name != null) ? SERVICE_NAME.append(name) : SERVICE_NAME; of getServiceName(name) : ServiceName
+	//-> the condition (defaultStack != null) && !defaultStack.equals(ProtocolStackServiceNameFactory.DEFAULT_STACK) (infinispan 8f446b6d)
+	private static boolean nonBooleanReturnMappedToCondition(AbstractCodeMapping mapping, VariableDeclarationContainer inlinedOperation, Constants LANG1) {
+		if(!(inlinedOperation instanceof UMLOperation operation) || operation.getReturnParameter() == null || operation.getReturnParameter().getType() == null) {
+			return false;
+		}
+		if(!mapping.getFragment1().getString().startsWith(LANG1.RETURN_SPACE)) {
+			return false;
+		}
+		CodeElementType type = mapping.getFragment2().getLocationInfo().getCodeElementType();
+		if(!type.equals(CodeElementType.IF_STATEMENT_CONDITION) && !type.equals(CodeElementType.WHILE_STATEMENT_CONDITION) && !type.equals(CodeElementType.DO_STATEMENT_CONDITION) &&
+				!type.equals(CodeElementType.FOR_STATEMENT_CONDITION) && !type.equals(CodeElementType.TERNARY_OPERATOR_CONDITION)) {
+			return false;
+		}
+		//the types that may hold a boolean value
+		String returnType = operation.getReturnParameter().getType().getClassType();
+		return !Set.of("boolean", "Boolean", "bool", "Object", "any", "unknown", "Inferred").contains(returnType);
+	}
+
 	private boolean moveAndInlineMatchCondition(UMLOperationBodyMapper operationBodyMapper, UMLOperationBodyMapper parentMapper) {
 		List<AbstractCodeMapping> mappingList = new ArrayList<AbstractCodeMapping>(operationBodyMapper.getMappings());
 		if((operationBodyMapper.getContainer1().isGetter() || operationBodyMapper.getContainer1().isDelegate() != null) && mappingList.size() == 1) {
@@ -6248,7 +7219,7 @@ public class UMLModelDiff {
 			}
 		}
 		int mappings = operationBodyMapper.mappingsWithoutBlocks();
-		int nonMappedElementsT1 = operationBodyMapper.nonMappedElementsT1()-delegateStatements;
+		int nonMappedElementsT1 = operationBodyMapper.nonMappedElementsT1()+operationBodyMapper.nonMappedLambdaElementsT1()-delegateStatements;
 		for(AbstractCodeMapping mapping : mappingList) {
 			if(mapping.getFragment1() instanceof AbstractExpression) {
 				if(mapping.getFragment1().getVariables().size() == 1 && mapping.getFragment1().getString().equals(mapping.getFragment1().getVariables().get(0).getString())) {
@@ -6272,8 +7243,11 @@ public class UMLModelDiff {
 					(mapping.getFragment2().getString().endsWith("++") || mapping.getFragment2().getString().contains(" == "))) {
 				mappings--;
 			}
-			if(mapping.getFragment1() instanceof StatementObject && mapping.getFragment2() instanceof StatementObject &&
+			else if(mapping.getFragment1() instanceof StatementObject && mapping.getFragment2() instanceof StatementObject &&
 					mapping.getFragment1().getArrayAccesses().size() != mapping.getFragment2().getArrayAccesses().size()) {
+				mappings--;
+			}
+			else if(nonBooleanReturnMappedToCondition(mapping, operationBodyMapper.getContainer1(), operationBodyMapper.LANG1)) {
 				mappings--;
 			}
 		}
@@ -6348,7 +7322,10 @@ public class UMLModelDiff {
 	}
 
 	private boolean includesReplacementInvolvingAddedMethod(UMLOperationBodyMapper mapper, UMLOperation addedOperation, VariableDeclarationContainer caller, UMLAbstractClassDiff classDiff) {
-		Set<Replacement> replacements = mapper.getReplacementsInvolvingMethodInvocation();
+		return includesReplacementInvolvingAddedMethod(mapper, mapper.getReplacementsInvolvingMethodInvocation(), addedOperation, caller, classDiff);
+	}
+
+	private boolean includesReplacementInvolvingAddedMethod(UMLOperationBodyMapper mapper, Set<Replacement> replacements, UMLOperation addedOperation, VariableDeclarationContainer caller, UMLAbstractClassDiff classDiff) {
 		for(Replacement replacement : replacements) {
 			if(replacement instanceof ClassInstanceCreationWithMethodInvocationReplacement) {
 				ClassInstanceCreationWithMethodInvocationReplacement r = (ClassInstanceCreationWithMethodInvocationReplacement)replacement;
@@ -6361,8 +7338,8 @@ public class UMLModelDiff {
 				if(r.getInvokedOperationAfter().matchesOperation(addedOperation, caller, classDiff, this)) {
 					return true;
 				}
-				String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(r.getInvokedOperationAfter().getName());
-				String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(addedOperation.getNonQualifiedClassName());
+				String[] tokens1 = LeafType.splitCamelCase(r.getInvokedOperationAfter().getName());
+				String[] tokens2 = LeafType.splitCamelCase(addedOperation.getNonQualifiedClassName());
 				int commonTokens = 0;
 				for(String token1 : tokens1) {
 					for(String token2 : tokens2) {
@@ -6635,6 +7612,8 @@ public class UMLModelDiff {
 	}
 
 	private void checkForExtractedAndMovedOperations(List<UMLOperationBodyMapper> mappers, List<UMLOperation> addedOperations) throws RefactoringMinerTimedOutException {
+		//the replacements involving method invocations of each mapper, computed once per mapper until a candidate mapper is built (it may change the mappers)
+		Map<UMLOperationBodyMapper, Set<Replacement>> replacementsInvolvingMethodInvocation = new IdentityHashMap<>();
 		for(Iterator<UMLOperation> addedOperationIterator = addedOperations.iterator(); addedOperationIterator.hasNext();) {
 			UMLOperation addedOperation = addedOperationIterator.next();
 			AbstractCall delegateCall = addedOperation.isDelegate();
@@ -6662,7 +7641,7 @@ public class UMLModelDiff {
 							continue;
 						}
 					}
-					if(!className.equals(addedOperation.getClassName()) && (mapper.nonMappedElementsT1() > 0 || includesReplacementInvolvingAddedMethod(mapper, addedOperation, mapper.getContainer2(), mapper.getClassDiff())) && !mapper.containsExtractOperationRefactoring(addedOperation) && !processedOperationPairs.contains(pair)) {
+					if(!className.equals(addedOperation.getClassName()) && (mapper.nonMappedElementsT1() > 0 || includesReplacementInvolvingAddedMethod(mapper, replacementsInvolvingMethodInvocation.computeIfAbsent(mapper, UMLOperationBodyMapper::getReplacementsInvolvingMethodInvocation), addedOperation, mapper.getContainer2(), mapper.getClassDiff())) && !mapper.containsExtractOperationRefactoring(addedOperation) && !processedOperationPairs.contains(pair)) {
 						processedOperationPairs.add(pair);
 						List<AbstractCall> operationInvocations = mapper.getInvocationsInSourceOperationAfterExtraction();
 						List<AbstractCall> addedOperationInvocations = new ArrayList<AbstractCall>();
@@ -6713,6 +7692,9 @@ public class UMLModelDiff {
 									addedOperationInvocations.add(invocation);
 								}
 							}
+						}
+						if(!addedOperationInvocations.isEmpty()) {
+							replacementsInvolvingMethodInvocation.clear();
 						}
 						for(AbstractCall addedOperationInvocation : addedOperationInvocations) {
 							if(!anotherAddedMethodExistsWithBetterMatchingInvocationExpression(addedOperationInvocation, addedOperation, addedOperations) &&
@@ -7291,7 +8273,8 @@ public class UMLModelDiff {
 		if(operationBodyMapper.getContainer2().getBodyHashCode() == parentMapper.getContainer2().getBodyHashCode()) {
 			return false;
 		}
-		int mappings = operationBodyMapper.mappingsWithoutBlocks();
+		//a return of an entirely different expression from a nested function is no evidence of the extraction, i.e., return queryStorage; -> return !!wrapperState.connectionsStore...; (compass 00209272)
+		int mappings = operationBodyMapper.mappingsWithoutBlocks() - operationBodyMapper.lambdaShellMappings() - operationBodyMapper.nestedReplacedReturnMappings();
 		int nonMappedElementsT1 = operationBodyMapper.nonMappedElementsT1();
 		int nonMappedElementsT2 = operationBodyMapper.nonMappedElementsT2();
 		List<AbstractCodeMapping> exactMatchList = operationBodyMapper.getExactMatches();
@@ -7583,11 +8566,20 @@ public class UMLModelDiff {
 		return false;
 	}
 
-	private UMLOperation findOperationWithIdenticalSignature(UMLOperation operation, List<UMLOperation> otherOperations) {
+	//the operation with an identical signature, or the test with the same name, since a test keeps its name when it is moved and parameterized,
+	//i.e., testConsumeContent() of CloudEventsV01Test -> testConsumeContent(CloudEvent) of the moved KnativeHttpTest (camel-k-runtime be1557b1)
+	private UMLOperation findOperationKeepingItsName(UMLOperation operation, List<UMLOperation> otherOperations) {
 		List<UMLOperation> matchingOperations = new ArrayList<UMLOperation>();
 		for(UMLOperation otherOperation : otherOperations) {
 			if(otherOperation.equalSignature(operation)) {
 				matchingOperations.add(otherOperation);
+			}
+		}
+		if(matchingOperations.isEmpty() && testMethod(operation)) {
+			for(UMLOperation otherOperation : otherOperations) {
+				if(testMethod(otherOperation) && otherOperation.getName().equals(operation.getName())) {
+					matchingOperations.add(otherOperation);
+				}
 			}
 		}
 		if(matchingOperations.size() == 1) {
@@ -7602,13 +8594,11 @@ public class UMLModelDiff {
 				UMLOperation addedOperation = addedOperationIterator.next();
 				if(addedOperation.getLANG().equals(Constants.CPP) && addedOperation.getName().endsWith("_Test::TestBody"))
 					continue;
-				double addedOperationBuilderStatementRatio = addedOperation.builderStatementRatio();
 				TreeMap<Integer, List<UMLOperationBodyMapper>> operationBodyMapperMap = new TreeMap<Integer, List<UMLOperationBodyMapper>>();
-				UMLOperation removedOperation2 = findOperationWithIdenticalSignature(addedOperation, removedOperations);
+				UMLOperation removedOperation2 = findOperationKeepingItsName(addedOperation, removedOperations);
 				if(removedOperation2 != null) {
 					Pair<VariableDeclarationContainer, VariableDeclarationContainer> pair = Pair.of(removedOperation2, addedOperation);
-					if(!processedOperationPairs.contains(pair) && removedOperation2.testMethodCheck(addedOperation) && !removedOperation2.getClassName().equals(addedOperation.getClassName()) &&
-							removedOperation2.builderStatementRatio() < BUILDER_STATEMENT_RATIO_THRESHOLD && addedOperationBuilderStatementRatio < BUILDER_STATEMENT_RATIO_THRESHOLD) {
+					if(!processedOperationPairs.contains(pair) && removedOperation2.testMethodCheck(addedOperation) && !removedOperation2.getClassName().equals(addedOperation.getClassName())) {
 						UMLClassBaseDiff umlClassDiff = getUMLClassDiff(removedOperation2.getClassName());
 						if(umlClassDiff == null) {
 							umlClassDiff = getUMLClassDiff(addedOperation.getClassName());
@@ -7643,6 +8633,8 @@ public class UMLModelDiff {
 						}
 					}
 				}
+				//a moved test keeping its name is preferred over the tests with other names
+				boolean testKeepingItsName = removedOperation2 != null && movedTest(removedOperation2, addedOperation) && !operationBodyMapperMap.isEmpty();
 				List<OperationPair> candidatePairs = new ArrayList<OperationPair>();
 				for(Iterator<UMLOperation> removedOperationIterator = removedOperations.iterator(); removedOperationIterator.hasNext();) {
 					UMLOperation removedOperation = removedOperationIterator.next();
@@ -7652,7 +8644,7 @@ public class UMLModelDiff {
 					boolean sameClassNameButDifferentFilePath = removedOperation.getClassName().equals(addedOperation.getClassName()) &&
 							(!removedOperation.getLocationInfo().getFilePath().equals(addedOperation.getLocationInfo().getFilePath()) || removedOperation.getAnonymousClassContainer().isPresent() || addedOperation.getAnonymousClassContainer().isPresent());
 					if(!processedOperationPairs.contains(pair) && removedOperation.testMethodCheck(addedOperation) && (!removedOperation.getClassName().equals(addedOperation.getClassName()) || sameClassNameButDifferentFilePath) &&
-							removedOperation.builderStatementRatio() < BUILDER_STATEMENT_RATIO_THRESHOLD && addedOperationBuilderStatementRatio < BUILDER_STATEMENT_RATIO_THRESHOLD) {
+							!(testKeepingItsName && movedTest(removedOperation, addedOperation)) && !testNameKeptElsewhere(removedOperation, addedOperation)) {
 						candidatePairs.add(new OperationPair(removedOperation, addedOperation));
 					}
 				}
@@ -7734,13 +8726,11 @@ public class UMLModelDiff {
 				UMLOperation removedOperation = removedOperationIterator.next();
 				if(removedOperation.getLANG().equals(Constants.CPP) && removedOperation.getName().endsWith("_Test::TestBody"))
 					continue;
-				double removedOperationBuilderStatementRatio = removedOperation.builderStatementRatio();
 				TreeMap<Integer, List<UMLOperationBodyMapper>> operationBodyMapperMap = new TreeMap<Integer, List<UMLOperationBodyMapper>>();
-				UMLOperation addedOperation2 = findOperationWithIdenticalSignature(removedOperation, addedOperations);
+				UMLOperation addedOperation2 = findOperationKeepingItsName(removedOperation, addedOperations);
 				if(addedOperation2 != null) {
 					Pair<VariableDeclarationContainer, VariableDeclarationContainer> pair = Pair.of(removedOperation, addedOperation2);
-					if(!processedOperationPairs.contains(pair) && removedOperation.testMethodCheck(addedOperation2) && !removedOperation.getClassName().equals(addedOperation2.getClassName()) &&
-							removedOperationBuilderStatementRatio < BUILDER_STATEMENT_RATIO_THRESHOLD && addedOperation2.builderStatementRatio() < BUILDER_STATEMENT_RATIO_THRESHOLD) {
+					if(!processedOperationPairs.contains(pair) && removedOperation.testMethodCheck(addedOperation2) && !removedOperation.getClassName().equals(addedOperation2.getClassName())) {
 						UMLClassBaseDiff umlClassDiff = getUMLClassDiff(removedOperation.getClassName());
 						if(umlClassDiff == null) {
 							umlClassDiff = getUMLClassDiff(addedOperation2.getClassName());
@@ -7775,6 +8765,8 @@ public class UMLModelDiff {
 						}
 					}
 				}
+				//a moved test keeping its name is preferred over the tests with other names
+				boolean testKeepingItsName = addedOperation2 != null && movedTest(removedOperation, addedOperation2) && !operationBodyMapperMap.isEmpty();
 				List<OperationPair> candidatePairs = new ArrayList<OperationPair>();
 				for(Iterator<UMLOperation> addedOperationIterator = addedOperations.iterator(); addedOperationIterator.hasNext();) {
 					UMLOperation addedOperation = addedOperationIterator.next();
@@ -7784,7 +8776,7 @@ public class UMLModelDiff {
 					boolean sameClassNameButDifferentFilePath = removedOperation.getClassName().equals(addedOperation.getClassName()) &&
 							(!removedOperation.getLocationInfo().getFilePath().equals(addedOperation.getLocationInfo().getFilePath()) || removedOperation.getAnonymousClassContainer().isPresent() || addedOperation.getAnonymousClassContainer().isPresent());
 					if(!processedOperationPairs.contains(pair) && removedOperation.testMethodCheck(addedOperation) && (!removedOperation.getClassName().equals(addedOperation.getClassName()) || sameClassNameButDifferentFilePath) &&
-							removedOperationBuilderStatementRatio < BUILDER_STATEMENT_RATIO_THRESHOLD && addedOperation.builderStatementRatio() < BUILDER_STATEMENT_RATIO_THRESHOLD) {
+							!(testKeepingItsName && movedTest(removedOperation, addedOperation)) && !testNameKeptElsewhere(removedOperation, addedOperation)) {
 						candidatePairs.add(new OperationPair(removedOperation, addedOperation));
 					}
 				}
@@ -7869,6 +8861,41 @@ public class UMLModelDiff {
 			umlClassDiff = getUMLClassDiff(addedOperation.getClassName());
 		}
 		return umlClassDiff;
+	}
+
+	//a moved test keeps its name: a removed test whose name is still declared by another test of the target class became that test, not another test of the class,
+	//i.e., testCacheSegmentWithCopySegmentStartedState() is moved to testCacheSegmentWithCopySegmentStartedState(RemoteLogSegmentLifecycleManager) of RemoteLogSegmentLifecycleTest,
+	//not to testRemoteLogSegmentLifeCycle(RemoteLogSegmentLifecycleManager) of the same class (kafka e8ce93bd),
+	//and an added test whose name was declared by another test of the source class comes from that test,
+	//i.e., testAddConsumer(CloudEvent) of the moved KnativeHttpTest comes from its testAddConsumer(), not from its testWithRexFilters() (camel-k-runtime be1557b1),
+	//while the methods of production code often keep their name for a new body, i.e., parse(string, tokens, classLoader) of PredicateParser is moved to parsePredicate(string, classLoader),
+	//while PredicateParser still declares parse(string, classLoader) (undertow d5b2bb8c)
+	private boolean testNameKeptElsewhere(UMLOperation removedOperation, UMLOperation addedOperation) {
+		return movedTest(removedOperation, addedOperation) && !removedOperation.getName().equals(addedOperation.getName()) &&
+				(otherTestNamed(childModel, addedOperation, removedOperation.getName()) || otherTestNamed(parentModel, removedOperation, addedOperation.getName()));
+	}
+
+	private static boolean movedTest(UMLOperation removedOperation, UMLOperation addedOperation) {
+		return testMethod(removedOperation) && testMethod(addedOperation);
+	}
+
+	private static boolean testMethod(UMLOperation operation) {
+		return operation.hasTestAnnotation() || operation.hasParameterizedTestAnnotation();
+	}
+
+	//another test with the name, declared by the class declaring the operation in its file
+	private static boolean otherTestNamed(UMLModel model, UMLOperation operation, String name) {
+		for(UMLClass umlClass : model.getClassList()) {
+			if(umlClass.getName().equals(operation.getClassName()) && umlClass.getSourceFile().equals(operation.getLocationInfo().getFilePath())) {
+				for(UMLOperation op : umlClass.getOperations()) {
+					if(op != operation && op.getName().equals(name) && testMethod(op)) {
+						return true;
+					}
+				}
+				return false;
+			}
+		}
+		return false;
 	}
 
 	private void processMethodPairs(List<UMLOperation> removedOperations, List<UMLOperation> addedOperations,
@@ -8093,6 +9120,26 @@ public class UMLModelDiff {
 		return list4;
 	}
 
+	//the parameterized tests reported with dropped moves, which are tentative moves of a test, i.e., queryRelationshipsMustApplyLimit() of the @Nested class FulltextProceduresTest.SkipAndLimitRelationships
+	//-> queryEntitiesWithSkipAndLimitMustIncludeEntitiesAddedInTransaction(EntityUtil) of FulltextIndexSkipAndLimitTest, while the class diff pairs it with queryEntitiesMustApplyLimit(EntityUtil) (neo4j 0ca1583e),
+	//and the parameterized tests of the class diff taking over the moves are added again, as an equal report of a dropped move kept them out of the refactorings
+	private void removeParameterizedTestsOfMoves(Collection<? extends Refactoring> moves, Collection<Refactoring> classDiffRefactorings) {
+		Set<UMLOperationBodyMapper> mappers = new HashSet<>();
+		for(Refactoring r : moves) {
+			if(r instanceof MoveOperationRefactoring move) {
+				mappers.add(move.getBodyMapper());
+			}
+		}
+		if(!mappers.isEmpty()) {
+			refactorings.removeIf(r -> r instanceof ParameterizeTestRefactoring parameterize && mappers.contains(parameterize.getBodyMapper()));
+			for(Refactoring r : classDiffRefactorings) {
+				if(r instanceof ParameterizeTestRefactoring) {
+					refactorings.add(r);
+				}
+			}
+		}
+	}
+
 	//moves of operations that are matched by another mapper in the class diff, i.e., the same method also moved to another class
 	private Set<Refactoring> movesOfOperationsMatchedInClassDiff(UMLClassBaseDiff classDiff, Set<Refactoring> refactorings) {
 		Set<Refactoring> moves = new LinkedHashSet<Refactoring>();
@@ -8149,7 +9196,7 @@ public class UMLModelDiff {
 			if(container2ClassName.contains(".")) {
 				container2ClassName = container2ClassName.substring(container2ClassName.lastIndexOf(".") + 1, container2ClassName.length());
 			}
-			String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(superclassType);
+			String[] tokens1 = LeafType.splitCamelCase(superclassType);
 			int matches = 0;
 			for(String token : tokens1) {
 				if(container2ClassName.contains(token)) {
@@ -8165,7 +9212,7 @@ public class UMLModelDiff {
 			if(container1ClassName.contains(".")) {
 				container1ClassName = container1ClassName.substring(container1ClassName.lastIndexOf(".") + 1, container1ClassName.length());
 			}
-			String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(superclassType);
+			String[] tokens1 = LeafType.splitCamelCase(superclassType);
 			int matches = 0;
 			for(String token : tokens1) {
 				if(container1ClassName.contains(token)) {
@@ -8271,6 +9318,11 @@ public class UMLModelDiff {
 			if(!skip) {
 				refactorings.addAll(firstMapper.getRefactorings());
 				refactorings.add(refactoring);
+				//a test moved from a removed class to an added class and parameterized, which the refactorings of its mapper without a class diff cannot report,
+				//i.e., testGetTotalSpace() -> testGetTotalSpace(long num) (cryptofs 5741bccf), dropped with the move if the move is tentative
+				if(firstMapper.getClassDiff() == null && UMLAbstractClassDiff.parameterizedByPairing(removedOperation, addedOperation)) {
+					refactorings.add(new ParameterizeTestRefactoring(firstMapper, UMLAbstractClassDiff.migratedTest(removedOperation, this, null)));
+				}
 				for(CandidateAttributeRefactoring candidate : firstMapper.getCandidateAttributeRenames()) {
 					String before = PrefixSuffixUtils.normalize(candidate.getOriginalVariableName(), LANG1);
 					String after = PrefixSuffixUtils.normalize(candidate.getRenamedVariableName(), LANG2);
@@ -8479,6 +9531,94 @@ public class UMLModelDiff {
 		}
 	}
 
+	//the top-level statements of a deleted JavaScript/TypeScript module moved to an existing module,
+	//i.e., a test fixture file merged into another fixture file of the same kind
+	private void checkForMovedCodeFromRemovedModules() throws RefactoringMinerTimedOutException {
+		for(UMLClass removedClass : removedClasses) {
+			if(!removedClass.isModule() || removedClass.getContainer().isEmpty() || !PathFileUtils.isTypeScriptFile(removedClass.getSourceFile())) {
+				continue;
+			}
+			ModuleContainer container1 = removedClass.getContainer().get();
+			if(container1.getStatementList().isEmpty() || !container1.getDescribeMap().isEmpty() || !allOperationsMoved(removedClass)) {
+				continue;
+			}
+			String fileName1 = removedClass.getSourceFile().substring(removedClass.getSourceFile().lastIndexOf('/') + 1);
+			UMLOperationBodyMapper bestMapper = null;
+			boolean bestSameFileName = false;
+			for(UMLClassDiff classDiff : commonClassDiffList) {
+				if(!classDiff.getNextClass().isModule()) {
+					continue;
+				}
+				for(UMLOperationBodyMapper mapper : classDiff.getOperationBodyMapperList()) {
+					if(mapper.getContainer2() instanceof ModuleContainer && mapper.nonMappedElementsT2() > 0) {
+						UMLOperationBodyMapper moveCodeMapper = new UMLOperationBodyMapper(container1, mapper, classDiff, f -> declaresClassMovedFromAnotherFile(f, removedClass.getSourceFile()));
+						if(allTopLevelStatementsMapped(container1, moveCodeMapper)) {
+							String nextFile = classDiff.getNextClass().getSourceFile();
+							boolean sameFileName = nextFile.substring(nextFile.lastIndexOf('/') + 1).equals(fileName1);
+							//the target with the most mappings, or the one with the same file name among equal ones
+							if(bestMapper == null || moveCodeMapper.getMappings().size() > bestMapper.getMappings().size() ||
+									(moveCodeMapper.getMappings().size() == bestMapper.getMappings().size() && sameFileName && !bestSameFileName)) {
+								bestMapper = moveCodeMapper;
+								bestSameFileName = sameFileName;
+							}
+						}
+					}
+				}
+			}
+			if(bestMapper != null) {
+				refactorings.add(new MoveCodeRefactoring(bestMapper.getContainer1(), bestMapper.getContainer2(), bestMapper, Type.MOVE_BETWEEN_FILES));
+			}
+		}
+	}
+
+	//the functions of the deleted module are part of it too, so that a module whose functions are deleted is not moved because of its few top-level statements,
+	//i.e., const debug = Debug('compass-e2e-tests').extend('keychain') of the deleted keychain.ts and the new const debug = Debug('import-export-connections') of a test
+	private boolean allOperationsMoved(UMLClass removedClass) {
+		for(UMLOperation operation : removedClass.getOperations()) {
+			boolean moved = false;
+			for(Refactoring r : refactorings) {
+				if(r instanceof MoveOperationRefactoring move && move.getOriginalOperation().equals(operation)) {
+					moved = true;
+					break;
+				}
+			}
+			if(!moved) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	//the statement declares a class moved from another file, i.e., an object literal of another deleted fixture merged into the same file
+	private boolean declaresClassMovedFromAnotherFile(AbstractCodeFragment fragment2, String filePath1) {
+		List<UMLClassBaseDiff> classDiffs = new ArrayList<>();
+		classDiffs.addAll(classMoveDiffList);
+		classDiffs.addAll(innerClassMoveDiffList);
+		classDiffs.addAll(classRenameDiffList);
+		for(UMLClassBaseDiff classDiff : classDiffs) {
+			if(!classDiff.getOriginalClass().getSourceFile().equals(filePath1) &&
+					classDiff.getNextClass().getSourceFile().equals(fragment2.getLocationInfo().getFilePath()) &&
+					fragment2.getLocationInfo().subsumes(classDiff.getNextClass().getLocationInfo())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//the whole deleted module is moved, so that a few statements matching by chance are not reported as moved code
+	private static boolean allTopLevelStatementsMapped(ModuleContainer container1, UMLOperationBodyMapper moveCodeMapper) {
+		Set<AbstractCodeFragment> mapped = new HashSet<>();
+		for(AbstractCodeMapping mapping : moveCodeMapper.getMappings()) {
+			mapped.add(mapping.getFragment1());
+		}
+		for(AbstractStatement statement : container1.getStatementList()) {
+			if(!mapped.contains(statement)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private void checkForMovedCodeBetweenTestFixtures() throws RefactoringMinerTimedOutException {
 		List<UMLOperationBodyMapper> mappersWithUnmatchedStatementsInSetUpT1 = new ArrayList<UMLOperationBodyMapper>();
 		List<UMLOperationBodyMapper> mappersWithUnmatchedStatementsInSetUpT2 = new ArrayList<UMLOperationBodyMapper>();
@@ -8524,7 +9664,8 @@ public class UMLModelDiff {
 						}
 					}
 				}
-				if(moveCodeMapper.getMappings().size() > 0) {
+				moveCodeMapper.removeMappingsToPreexistingStatements();
+				if(moveCodeMapper.containsMovedCode()) {
 					MoveCodeRefactoring ref = new MoveCodeRefactoring(moveCodeMapper.getContainer1(), moveCodeMapper.getContainer2(), moveCodeMapper, Type.MOVE_BETWEEN_FILES);
 					if(!moveCodeMappers.contains(moveCodeMapper))
 						moveCodeMappers.add(moveCodeMapper);
@@ -8551,7 +9692,8 @@ public class UMLModelDiff {
 						}
 					}
 				}
-				if(moveCodeMapper.getMappings().size() > 0) {
+				moveCodeMapper.removeMappingsToPreexistingStatements();
+				if(moveCodeMapper.containsMovedCode()) {
 					MoveCodeRefactoring ref = new MoveCodeRefactoring(moveCodeMapper.getContainer1(), moveCodeMapper.getContainer2(), moveCodeMapper, Type.MOVE_BETWEEN_FILES);
 					if(!moveCodeMappers.contains(moveCodeMapper))
 						moveCodeMappers.add(moveCodeMapper);
@@ -8799,8 +9941,8 @@ public class UMLModelDiff {
 		}
 		boolean matchingClassName = false;
 		if(operationBodyMapper.getContainer1().isConstructor() && operationBodyMapper.getContainer2().isConstructor()) {
-			String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(operationBodyMapper.getContainer1().getClassName());
-			String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(operationBodyMapper.getContainer2().getClassName());
+			String[] tokens1 = LeafType.splitCamelCase(operationBodyMapper.getContainer1().getClassName());
+			String[] tokens2 = LeafType.splitCamelCase(operationBodyMapper.getContainer2().getClassName());
 			int commonTokens = 0;
 			for(String token1 : tokens1) {
 				for(String token2 : tokens2) {
@@ -9109,7 +10251,9 @@ public class UMLModelDiff {
 			UMLAbstractClass class2 = findClassInChildModel(addedOperation.getClassName());
 			boolean commonSuperclass = class1 != null && class2 != null && class1.getSuperclass() != null && class2.getSuperclass() != null &&
 					class1.getSuperclass().equals(class2.getSuperclass());
-			if(!commonSuperclass)
+			//the constructor of a moved class, i.e., constructor(c, roundNumber) of class Block in block.js and in block.ts, which extends JSONRequest (algorand 65ef211b)
+			boolean sameClassName = class1 != null && class2 != null && class1.getNonQualifiedName().equals(class2.getNonQualifiedName());
+			if(!commonSuperclass && !sameClassName)
 				return false;
 		}
 		boolean equalReturnTypeAndTypeParameter = (addedOperation.equalReturnParameter(removedOperation) || addedOperation.equalReturnParameterWithPluralClassType(removedOperation)) &&
@@ -9238,6 +10382,7 @@ public class UMLModelDiff {
 			}
 		}
 		refactorings.removeAll(toBeRemoved);
+		removeParameterizedTestsOfMoves(toBeRemoved, List.of());
 		if(competingPullUp) {
 			return true;
 		}

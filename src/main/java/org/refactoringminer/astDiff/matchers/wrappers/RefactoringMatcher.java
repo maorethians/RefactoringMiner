@@ -12,6 +12,7 @@ import org.refactoringminer.api.RefactoringType;
 import org.refactoringminer.astDiff.matchers.statement.BasicTreeMatcher;
 import org.refactoringminer.astDiff.matchers.statement.GeneralMatcher;
 import org.refactoringminer.astDiff.matchers.statement.LeafMatcher;
+import org.refactoringminer.astDiff.matchers.statement.ObjectTypeMatcher;
 import org.refactoringminer.astDiff.models.ExtendedMultiMappingStore;
 import org.refactoringminer.astDiff.models.OptimizationData;
 import org.refactoringminer.astDiff.utils.Constants;
@@ -402,6 +403,9 @@ public class RefactoringMatcher extends OptimizationAwareMatcher {
                     }
                 }
             }
+            else if (refactoring instanceof ExtractTypeAliasRefactoring extractTypeAliasRefactoring) {
+                processExtractTypeAlias(srcTree, dstTree, mappingStore, extractTypeAliasRefactoring);
+            }
             else if (refactoring instanceof InvertConditionRefactoring) {
                 InvertConditionRefactoring invertConditionRefactoring = (InvertConditionRefactoring) refactoring;
                 if (inOtherFiles(invertConditionRefactoring.getOriginalConditional(), invertConditionRefactoring.getInvertedConditional())) continue;
@@ -557,6 +561,50 @@ public class RefactoringMatcher extends OptimizationAwareMatcher {
         }
     }
 
+    //the inline type is matched with the type of the type alias it is extracted to, instead of the name of the type alias replacing it: an inline object type
+    //member by member with the object type of the type alias, i.e., { options: PlanningSessionOptions; canPlan: boolean; ... } -> type OptionsListProps =
+    //{ options: PlanningSessionOptions; canPlan: boolean; viewerId: string; ... }, where OptionsListProps is the new type of the parameter (NikolAI pull request 271
+    //PlanningSessionOptions.tsx L23 -> R23), and any other type with the same aliased type, i.e., -> Tuple[np.ndarray, Dict[str, float], Dict[str, Any]] ->
+    //DataSourceAssignerResult: TypeAlias = Tuple[np.ndarray, Dict[str, float], Dict[str, Any]] (PyReactSim 449cdee0 source_utils.py L30 -> R17);
+    //the aliased type is matched once, with the first type replaced by the type alias
+    private void processExtractTypeAlias(Tree srcTree, Tree dstTree, ExtendedMultiMappingStore mappingStore, ExtractTypeAliasRefactoring refactoring) {
+        UMLTypeDeclaration typeAlias = refactoring.getExtractedTypeAlias();
+        if (!typeAlias.getLocationInfo().getFilePath().equals(dstPath) || refactoring.getTypeChanges().isEmpty()) return;
+        UMLType inlineType = ExtractTypeAliasRefactoring.originalType(refactoring.getTypeChanges().iterator().next());
+        if (inlineType == null || inlineType.getLocationInfo() == null || !inlineType.getLocationInfo().getFilePath().equals(srcPath)) return;
+        Constants LANG1 = new Constants(srcPath);
+        Constants LANG2 = new Constants(dstPath);
+        if (typeAlias instanceof UMLClass) {
+            Tree srcType = TreeUtilFunctions.findByLocationInfo(srcTree, inlineType.getLocationInfo(), LANG1, LANG1.OBJECT_TYPE);
+            Tree dstDeclaration = TreeUtilFunctions.findByLocationInfo(dstTree, typeAlias.getLocationInfo(), LANG2, LANG2.TYPE_ALIAS_DECLARATION);
+            if (srcType == null || dstDeclaration == null) return;
+            Tree dstType = TreeUtilFunctions.findFirstByType(dstDeclaration, LANG2.OBJECT_TYPE);
+            if (dstType == null) return;
+            for (Tree mappedType : new ArrayList<>(mappingStore.getDsts(srcType) != null ? mappingStore.getDsts(srcType) : Set.of())) {
+                mappingStore.removeMapping(srcType, mappedType);
+            }
+            new ObjectTypeMatcher(LANG1, LANG2).match(srcType, dstType, mappingStore);
+            return;
+        }
+        Tree srcType = TreeUtilFunctions.findByLocationInfo(srcTree, inlineType.getLocationInfo(), LANG1);
+        Tree dstDeclaration = TreeUtilFunctions.findByLocationInfo(dstTree, typeAlias.getLocationInfo(), LANG2);
+        if (srcType == null || dstDeclaration == null) return;
+        Tree dstType = null;
+        for (Tree descendant : dstDeclaration.getDescendants()) {
+            if (descendant.isIsomorphicTo(srcType)) {
+                dstType = descendant;
+                break;
+            }
+        }
+        if (dstType == null || mappingStore.isDstMapped(dstType)) return;
+        for (Tree srcNode : srcType.preOrder()) {
+            for (Tree mappedNode : new ArrayList<>(mappingStore.getDsts(srcNode) != null ? mappingStore.getDsts(srcNode) : Set.of())) {
+                mappingStore.removeMapping(srcNode, mappedNode);
+            }
+        }
+        mappingStore.addMappingRecursively(srcType, dstType);
+    }
+
     static boolean involvesMultipleClasses(Refactoring refactoring) {
         return refactoring.getInvolvedClassesBeforeRefactoring().size() > 1 || refactoring.getInvolvedClassesAfterRefactoring().size() > 1;
     }
@@ -578,8 +626,10 @@ public class RefactoringMatcher extends OptimizationAwareMatcher {
                 // Relied on || in order to ascertain at least one class involves (handling move to anonymous and vice versa)
                 boolean isNameMatching = refactoringClassNameBefore.equals(umlClassBefore.getName()) || refactoringClassNameAfter.equals(umlClassAfter.getName());
                 //the code moved between module-level statements and functions, and a nested function inlined to the function declaring it, have the module name as class name,
-                //i.e., mockGlobal() inlined to createSchemaFetch in module createSchemaFetch.__module__
-                if ((modelDiffRefactoring instanceof MoveCodeRefactoring || (modelDiffRefactoring instanceof InlineOperationRefactoring inline && inline.isInlinedToDeclaringOperation())) && umlClassBefore.isModule() && umlClassAfter.isModule()) {
+                //i.e., mockGlobal() inlined to createSchemaFetch in module createSchemaFetch.__module__, and so do the functions whose type is extracted to a type alias,
+                //i.e., PlanningSessionOptionsList in module PlanningSessionOptions.__module__
+                if ((modelDiffRefactoring instanceof MoveCodeRefactoring || modelDiffRefactoring instanceof ExtractTypeAliasRefactoring ||
+                        (modelDiffRefactoring instanceof InlineOperationRefactoring inline && inline.isInlinedToDeclaringOperation())) && umlClassBefore.isModule() && umlClassAfter.isModule()) {
                     isNameMatching = isNameMatching || refactoringClassNameBefore.equals(umlClassBefore.getPackageName()) || refactoringClassNameAfter.equals(umlClassAfter.getPackageName());
                 }
                 boolean bothInAnonymous = refactoringClassNameBefore.contains(umlClassBefore.getName()) && refactoringClassNameAfter.contains(umlClassAfter.getName());

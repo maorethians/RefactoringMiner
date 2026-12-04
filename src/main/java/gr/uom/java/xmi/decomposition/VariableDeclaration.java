@@ -1,6 +1,7 @@
 package gr.uom.java.xmi.decomposition;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -191,7 +192,7 @@ public class VariableDeclaration implements LocationInfoProvider, VariableDeclar
 		this.modifiers = new ArrayList<UMLModifier>();
 		this.locationInfo = new LocationInfo(sourceFolder, filePath, parameter, CodeElementType.SINGLE_VARIABLE_DECLARATION, fileContent);
 		this.LANG = PathFileUtils.getLang(locationInfo.getFilePath());
-		IASTName name = declarator.getName();
+		IASTName name = declaratorName(declarator);
 		this.variableName = name.toString();
 		if(declarator.getInitializer() != null) {
 			this.initializer = new AbstractExpression(sourceFolder, filePath, declarator.getInitializer(), CodeElementType.VARIABLE_DECLARATION_INITIALIZER, container, activeVariableDeclarations, fileContent);
@@ -203,6 +204,14 @@ public class VariableDeclaration implements LocationInfoProvider, VariableDeclar
 		int endOffset = container != null ? container.getLocationInfo().getEndOffset() : locationInfo.getEndOffset();
 		this.scope = new VariableScope(filePath, startOffset, endOffset);
 		this.actualSignature = parameter.getRawSignature();
+	}
+
+	//the name of a declarator, which is the name of its nested declarator for a pointer to a function, i.e., init in void (*init)(void)
+	public static IASTName declaratorName(IASTDeclarator declarator) {
+		while(declarator.getName().toString().isEmpty() && declarator.getNestedDeclarator() != null) {
+			declarator = declarator.getNestedDeclarator();
+		}
+		return declarator.getName();
 	}
 
 	//a parameter of a K&R function definition, i.e., b in int f(a, b) int a; char *b; { ... }, located at its declaration after the names of the parameters,
@@ -228,7 +237,7 @@ public class VariableDeclaration implements LocationInfoProvider, VariableDeclar
 		this.modifiers = new ArrayList<UMLModifier>();
 		this.locationInfo = new LocationInfo(sourceFolder, filePath, declarator, CodeElementType.VARIABLE_DECLARATION_STATEMENT, fileContent, initializerOutsideDeclarator(declarator));
 		this.LANG = PathFileUtils.getLang(locationInfo.getFilePath());
-		IASTName name = declarator.getName();
+		IASTName name = declaratorName(declarator);
 		this.variableName = name.toString();
 		if(declarator.getInitializer() != null) {
 			this.initializer = new AbstractExpression(sourceFolder, filePath, declarator.getInitializer(), CodeElementType.VARIABLE_DECLARATION_INITIALIZER, container, activeVariableDeclarations, fileContent);
@@ -256,6 +265,22 @@ public class VariableDeclaration implements LocationInfoProvider, VariableDeclar
 			scopeNode = name.getParent().getParent();
 		}
 		int startOffset = name.getFileLocation().getNodeOffset();
+		int endOffset = scopeNode.getFileLocation().getNodeOffset() + scopeNode.getFileLocation().getNodeLength();
+		this.scope = new VariableScope(filePath, startOffset, endOffset);
+		this.actualSignature = name.getRawSignature();
+	}
+
+	//a C++20 concept, which is a variable template of type concept located from its concept keyword, i.e., concept C = true; in template<typename T> concept C = true;
+	public VariableDeclaration(String filePath, IASTName name, UMLType type, LocationInfo locationInfo) {
+		this.annotations = new ArrayList<UMLAnnotation>();
+		this.modifiers = new ArrayList<UMLModifier>();
+		this.locationInfo = locationInfo;
+		this.LANG = PathFileUtils.getLang(locationInfo.getFilePath());
+		this.variableName = name.toString();
+		this.type = type;
+		//the scope of a concept is its translation unit or namespace, i.e., the parent of its template declaration
+		IASTNode scopeNode = name.getParent().getParent() != null && name.getParent().getParent().getParent() != null ? name.getParent().getParent().getParent() : name.getParent();
+		int startOffset = locationInfo.getStartOffset();
 		int endOffset = scopeNode.getFileLocation().getNodeOffset() + scopeNode.getFileLocation().getNodeLength();
 		this.scope = new VariableScope(filePath, startOffset, endOffset);
 		this.actualSignature = name.getRawSignature();
@@ -1134,6 +1159,29 @@ public class VariableDeclaration implements LocationInfoProvider, VariableDeclar
 		}
 	}
 
+	public String getThisDot() {
+		return LANG.THIS_DOT;
+	}
+
+	//the variable names a statement may use according to addStatementInScope: x for x, this.x, this.x. and for x.y (any prefix before a dot)
+	public static Set<String> namesUsedInScope(AbstractCodeFragment statement, String thisDot) {
+		Set<String> names = new HashSet<>();
+		for(LeafExpression variable : statement.getVariables()) {
+			String s = variable.getString();
+			names.add(s);
+			if(s.startsWith(thisDot)) {
+				names.add(s.substring(thisDot.length()));
+				if(s.endsWith(".") && s.length() > thisDot.length()) {
+					names.add(s.substring(thisDot.length(), s.length()-1));
+				}
+			}
+			for(int i = s.indexOf('.'); i >= 0; i = s.indexOf('.', i+1)) {
+				names.add(s.substring(0, i));
+			}
+		}
+		return names;
+	}
+
 	public Set<AbstractCodeFragment> getStatementsInScopeUsingVariable() {
 		return scope.getStatementsInScopeUsingVariable();
 	}
@@ -1596,7 +1644,8 @@ public class VariableDeclaration implements LocationInfoProvider, VariableDeclar
 		if(parent instanceof Swc4jAstAssignPat assignPat && assignPat.getLeft() == objectPattern) {
 			parent = assignPat.getParent();
 		}
-		if(parent instanceof ISwc4jAstPat || parent instanceof ISwc4jAstObjectPatProp) {
+		//a nested pattern, but not an arrow function, which is also a pattern in swc4j, i.e., ({ x, y }) => x + y
+		if((parent instanceof ISwc4jAstPat && !(parent instanceof Swc4jAstArrowExpr)) || parent instanceof ISwc4jAstObjectPatProp) {
 			return;
 		}
 		this.objectPatternOffset = objectPattern.getSpan().getStart();

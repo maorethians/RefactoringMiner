@@ -6,7 +6,7 @@ import static gr.uom.java.xmi.ModuleContainer.nestedItMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -14,14 +14,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import org.apache.commons.lang3.tuple.Pair;
 import org.refactoringminer.api.RefactoringMinerTimedOutException;
 
 import gr.uom.java.xmi.ModuleContainer;
 import gr.uom.java.xmi.UMLAnonymousClass;
+import gr.uom.java.xmi.UMLAttribute;
 import gr.uom.java.xmi.UMLClass;
 import gr.uom.java.xmi.UMLOperation;
 import gr.uom.java.xmi.diff.UMLAbstractClassDiff;
@@ -34,16 +33,13 @@ import gr.uom.java.xmi.diff.UMLModelDiff;
  * test by test, within the mapper of a module or of the callback of a matched test suite.
  * <p>
  * A matched test suite is a statement mapping of the module, and its callback, when it changed, is matched by a suite mapper:
- * the nested test suites and the tests are matched by their names, then the renamed ones by the similarity of their callbacks,
+ * the nested test suites and the tests are matched by their names, then the renamed ones by the mappers of their callbacks,
  * and the tests moved into (or out of) the test suites added (or removed) in the suite, while the changed tests are matched within their callbacks.
  * The functions and the types declared in the callbacks are matched by their names, and the data objects (i.e., object literals)
  * of the mapped statements are diffed once the statements are matched, as their diffs are skipped while matching the statements.
  * The mappings are kept in the lambda mappers of the statement mappings, i.e., not added to the mapper of the module, whose processing is costly.
  */
 class TestSuiteMatcher {
-	private static final double RENAMED_TEST_SIMILARITY = 0.5;
-	private static final double DATA_OBJECT_SIMILARITY = 0.5;
-	private static final Pattern TOKEN = Pattern.compile("[A-Za-z_$][\\w$]*|\\d+|'[^'\\n]*'|\"[^\"\\n]*\"|`[^`]*`");
 
 	private final UMLOperationBodyMapper mapper;
 
@@ -228,33 +224,29 @@ class TestSuiteMatcher {
 		nonMappedLeavesT2.removeIf(paired2::contains);
 	}
 
-	//the renamed tests are matched by the similarity of their callbacks, the most similar first,
-	//i.e., it('skips dart:async', ...) -> it('absorbs dart:async with empty-files sentinel', ...)
+	//the renamed tests are matched by the mappers of their callbacks, accepted as the callbacks of a statement are (at least as many mapped statements as non-mapped statements on each side),
+	//the pairs with the most identical statements (and then the most mapped statements) first, i.e., it('skips dart:async', ...) -> it('absorbs dart:async with empty-files sentinel', ...)
 	private void matchRenamedTests(List<AbstractStatement> unpaired1, List<AbstractStatement> unpaired2,
 			Set<AbstractStatement> paired1, Set<AbstractStatement> paired2, boolean testSuites) throws RefactoringMinerTimedOutException {
-		List<AbstractStatement> tests1 = unpaired1.stream().filter(t -> !paired1.contains(t)).toList();
-		List<AbstractStatement> tests2 = unpaired2.stream().filter(t -> !paired2.contains(t)).toList();
+		List<AbstractStatement> tests1 = unpaired1.stream().filter(t -> !paired1.contains(t) && t.getLambdas().size() > 0).toList();
+		List<AbstractStatement> tests2 = unpaired2.stream().filter(t -> !paired2.contains(t) && t.getLambdas().size() > 0).toList();
 		if(tests1.isEmpty() || tests2.isEmpty()) {
 			return;
 		}
-		List<Map<String, Integer>> tokens2 = new ArrayList<>();
-		for(AbstractStatement test2 : tests2) {
-			tokens2.add(tokens(callbackCode(test2)));
-		}
-		List<double[]> candidates = new ArrayList<>();
+		List<int[]> candidates = new ArrayList<>();
 		for(int i = 0; i < tests1.size(); i++) {
-			Map<String, Integer> tokens1 = tokens(callbackCode(tests1.get(i)));
 			for(int j = 0; j < tests2.size(); j++) {
-				double similarity = dice(tokens1, tokens2.get(j));
-				if(similarity >= RENAMED_TEST_SIMILARITY) {
-					candidates.add(new double[] {similarity, i, j});
+				UMLOperationBodyMapper callbackMapper = mapper.callbackMapperForComparison(tests1.get(i).getLambdas().get(0), tests2.get(j).getLambdas().get(0));
+				int mappings = callbackMapper.mappingsWithoutBlocks();
+				if(mappings > 0 && mappings >= callbackMapper.nonMappedElementsT1() && mappings >= callbackMapper.nonMappedElementsT2()) {
+					candidates.add(new int[] {callbackMapper.getExactMatches().size(), mappings, i, j});
 				}
 			}
 		}
-		candidates.sort((c1, c2) -> Double.compare(c2[0], c1[0]));
-		for(double[] candidate : candidates) {
-			AbstractStatement test1 = tests1.get((int)candidate[1]);
-			AbstractStatement test2 = tests2.get((int)candidate[2]);
+		candidates.sort((c1, c2) -> c1[0] != c2[0] ? Integer.compare(c2[0], c1[0]) : Integer.compare(c2[1], c1[1]));
+		for(int[] candidate : candidates) {
+			AbstractStatement test1 = tests1.get(candidate[2]);
+			AbstractStatement test2 = tests2.get(candidate[3]);
 			if(!paired1.contains(test1) && !paired2.contains(test2)) {
 				matchTest(test1, test2, testSuites);
 				paired1.add(test1);
@@ -297,8 +289,13 @@ class TestSuiteMatcher {
 		if(classDiff == null || lambda1.getNestedOperations().isEmpty() || lambda2.getNestedOperations().isEmpty()) {
 			return;
 		}
-		Map<String, List<UMLOperation>> operations1 = groupByName(lambda1.getNestedOperations(), UMLOperation::getName);
-		Map<String, List<UMLOperation>> operations2 = groupByName(lambda2.getNestedOperations(), UMLOperation::getName);
+		mapper.setNestedOperationMappers(matchNestedOperations(lambda1.getNestedOperations(), lambda2.getNestedOperations(), classDiff));
+	}
+
+	//the functions declared in the matched functions, i.e., function watch() {...} declared in function setup() {...}, are matched the same way
+	private static List<UMLOperationBodyMapper> matchNestedOperations(List<UMLOperation> nestedOperations1, List<UMLOperation> nestedOperations2, UMLAbstractClassDiff classDiff) throws RefactoringMinerTimedOutException {
+		Map<String, List<UMLOperation>> operations1 = groupByName(nestedOperations1, UMLOperation::getName);
+		Map<String, List<UMLOperation>> operations2 = groupByName(nestedOperations2, UMLOperation::getName);
 		List<UMLOperationBodyMapper> mappers = new ArrayList<>();
 		for(String name : operations1.keySet()) {
 			if(operations1.get(name).size() == 1 && operations2.containsKey(name) && operations2.get(name).size() == 1) {
@@ -308,15 +305,20 @@ class TestSuiteMatcher {
 					UMLOperationBodyMapper nestedMapper = new UMLOperationBodyMapper(operation1, operation2, classDiff);
 					//the matched variables (i.e., the parameters) of the mapper, which are computed with the refactorings within the body
 					nestedMapper.computeRefactoringsWithinBody();
+					if(!operation1.getNestedOperations().isEmpty() && !operation2.getNestedOperations().isEmpty()) {
+						nestedMapper.setNestedOperationMappers(matchNestedOperations(operation1.getNestedOperations(), operation2.getNestedOperations(), classDiff));
+					}
 					mappers.add(nestedMapper);
 				}
 			}
 		}
-		mapper.setNestedOperationMappers(mappers);
+		return mappers;
 	}
 
 	//the types declared in the callbacks (and not classes of the module) are matched by their names, when each name is declared once in each callback
 	private void matchNestedClasses(LambdaExpressionObject lambda1, LambdaExpressionObject lambda2) throws RefactoringMinerTimedOutException {
+		//the type aliases declared in the callbacks (and not type aliases of the module) are paired like the type aliases of a class
+		mapper.diffTypeAliases(lambda1.getTypeAliases(), lambda2.getTypeAliases());
 		if(lambda1.getNestedClasses().isEmpty() || lambda2.getNestedClasses().isEmpty()) {
 			return;
 		}
@@ -342,8 +344,8 @@ class TestSuiteMatcher {
 		}
 	}
 
-	//the objects not nested in other objects (i.e., the rows of it.each([...]) tables) of a mapped statement pair are aligned in order
-	//by the similarity of their tokens, and the changed ones are diffed, so that their properties are matched by their keys
+	//the objects (i.e., the rows of it.each([...]) tables), nested ones included, of a mapped statement pair are paired by their shared keys,
+	//and the changed ones are diffed, so that their properties are matched by their keys
 	private void diffDataObjects(AbstractCodeFragment statement1, AbstractCodeFragment statement2) throws RefactoringMinerTimedOutException {
 		if(statement1.getString().equals(statement2.getString())) {
 			return;
@@ -354,7 +356,7 @@ class TestSuiteMatcher {
 		List<UMLAnonymousClass> classes2 = new ArrayList<>();
 		for(AnonymousClassDeclarationObject declaration : statement1.getAnonymousClassDeclarations()) {
 			UMLAnonymousClass anonymousClass = mapper.findAnonymousClass1(declaration);
-			if(anonymousClass != null && anonymousClass.getOperations().isEmpty() && !ReplacementAlgorithm.nestedInAnotherAnonymousClass(statement1, declaration) && !insideLambda(statement1, declaration)) {
+			if(anonymousClass != null && anonymousClass.getOperations().isEmpty() && !insideLambda(statement1, declaration)) {
 				objects1.add(declaration);
 				classes1.add(anonymousClass);
 			}
@@ -364,7 +366,7 @@ class TestSuiteMatcher {
 		}
 		for(AnonymousClassDeclarationObject declaration : statement2.getAnonymousClassDeclarations()) {
 			UMLAnonymousClass anonymousClass = mapper.findAnonymousClass2(declaration);
-			if(anonymousClass != null && anonymousClass.getOperations().isEmpty() && !ReplacementAlgorithm.nestedInAnotherAnonymousClass(statement2, declaration) && !insideLambda(statement2, declaration)) {
+			if(anonymousClass != null && anonymousClass.getOperations().isEmpty() && !insideLambda(statement2, declaration)) {
 				objects2.add(declaration);
 				classes2.add(anonymousClass);
 			}
@@ -373,51 +375,62 @@ class TestSuiteMatcher {
 			return;
 		}
 		int n = objects1.size(), m = objects2.size();
-		List<Map<String, Integer>> tokens1 = new ArrayList<>();
-		List<Map<String, Integer>> tokens2 = new ArrayList<>();
-		for(AnonymousClassDeclarationObject object : objects1) {
-			tokens1.add(tokens(object.toString()));
-		}
-		for(AnonymousClassDeclarationObject object : objects2) {
-			tokens2.add(tokens(object.toString()));
-		}
-		double[][] similarity = new double[n][m];
+		//the objects sharing keys, the shared keys with the same value counted twice, i.e., { name: 'a', type: 'x' } and { name: 'a', type: 'y' } share 3,
+		//and the identical objects once more, as the spread elements of other expressions than names are not keys, i.e., { ...mocks[1].result, error: undefined } (apollo-client 932252b0)
+		int[][] shared = new int[n][m];
 		for(int i=0; i<n; i++) {
 			for(int j=0; j<m; j++) {
-				similarity[i][j] = dice(tokens1.get(i), tokens2.get(j));
-			}
-		}
-		//the order-preserving alignment maximizing the total similarity of the aligned objects
-		double[][] score = new double[n+1][m+1];
-		for(int i=n-1; i>=0; i--) {
-			for(int j=m-1; j>=0; j--) {
-				double best = Math.max(score[i+1][j], score[i][j+1]);
-				if(similarity[i][j] >= DATA_OBJECT_SIMILARITY) {
-					best = Math.max(best, similarity[i][j] + score[i+1][j+1]);
+				shared[i][j] = sharedKeys(classes1.get(i), classes2.get(j));
+				if(shared[i][j] > 0 && objects1.get(i).toString().equals(objects2.get(j).toString())) {
+					shared[i][j]++;
 				}
-				score[i][j] = best;
 			}
 		}
+		//the pairs sharing the most keys first, and then in the order of the objects, so that the pairs may cross when the objects are restructured,
+		//i.e., the arguments { currentTab: 'none', ... } and { connectionOptions: {...}, ... } merged into { action: { currentTab: 'none', ... }, connectionOptions: {...} }
+		//are paired with the nested and with the merged object (compass 199d4255), while the rows of a table keep their order
+		List<int[]> candidates = new ArrayList<>();
+		for(int i=0; i<n; i++) {
+			for(int j=0; j<m; j++) {
+				if(shared[i][j] > 0) {
+					candidates.add(new int[] {shared[i][j], i, j});
+				}
+			}
+		}
+		candidates.sort((c1, c2) -> c1[0] != c2[0] ? Integer.compare(c2[0], c1[0]) : c1[1] != c2[1] ? Integer.compare(c1[1], c2[1]) : Integer.compare(c1[2], c2[2]));
 		UMLAbstractClassDiff classDiff = mapper.getClassDiff();
 		UMLModelDiff modelDiff = mapper.getModelDiff();
-		int i = 0, j = 0;
-		while(i < n && j < m) {
-			if(similarity[i][j] >= DATA_OBJECT_SIMILARITY && score[i][j] == similarity[i][j] + score[i+1][j+1]) {
-				if(!objects1.get(i).toString().equals(objects2.get(j).toString())) {
-					UMLAnonymousClassDiff anonymousClassDiff = new UMLAnonymousClassDiff(classes1.get(i), classes2.get(j), classDiff, modelDiff);
-					anonymousClassDiff.process();
-					mapper.addPendingAnonymousClassDiff(anonymousClassDiff, statement1, statement2);
+		Set<Integer> paired1 = new HashSet<>(), paired2 = new HashSet<>();
+		for(int[] candidate : candidates) {
+			int i = candidate[1], j = candidate[2];
+			if(paired1.contains(i) || paired2.contains(j)) {
+				continue;
+			}
+			paired1.add(i);
+			paired2.add(j);
+			UMLAnonymousClassDiff anonymousClassDiff = new UMLAnonymousClassDiff(classes1.get(i), classes2.get(j), classDiff, modelDiff);
+			anonymousClassDiff.process();
+			mapper.addPendingAnonymousClassDiff(anonymousClassDiff, statement1, statement2);
+		}
+	}
+
+	//the keys of the objects with the same name, plus those with the same value
+	private static int sharedKeys(UMLAnonymousClass object1, UMLAnonymousClass object2) {
+		int shared = 0;
+		for(UMLAttribute attribute1 : object1.getAttributes()) {
+			for(UMLAttribute attribute2 : object2.getAttributes()) {
+				if(attribute1.getName().equals(attribute2.getName())) {
+					shared++;
+					AbstractExpression value1 = attribute1.getVariableDeclaration().getInitializer();
+					AbstractExpression value2 = attribute2.getVariableDeclaration().getInitializer();
+					if(value1 != null && value2 != null && value1.getString().equals(value2.getString())) {
+						shared++;
+					}
+					break;
 				}
-				i++;
-				j++;
-			}
-			else if(score[i][j] == score[i+1][j]) {
-				i++;
-			}
-			else {
-				j++;
 			}
 		}
+		return shared;
 	}
 
 	//the objects in the callbacks of the statement, i.e., of it(...), are matched by the mappers of the callbacks
@@ -468,30 +481,5 @@ class TestSuiteMatcher {
 			}
 		}
 		return false;
-	}
-
-	//the code of the callback of a test
-	private static String callbackCode(AbstractStatement test) {
-		return test.getLambdas().size() > 0 ? test.getLambdas().get(0).toString() : test.getString();
-	}
-
-	//the tokens of the code (identifiers, numbers, string literals), with their occurrences
-	private static Map<String, Integer> tokens(String code) {
-		Map<String, Integer> tokens = new HashMap<>();
-		Matcher matcher = TOKEN.matcher(code);
-		while(matcher.find()) {
-			tokens.merge(matcher.group(), 1, Integer::sum);
-		}
-		return tokens;
-	}
-
-	private static double dice(Map<String, Integer> tokens1, Map<String, Integer> tokens2) {
-		int size1 = 0, size2 = 0, common = 0;
-		for(int count : tokens1.values()) size1 += count;
-		for(int count : tokens2.values()) size2 += count;
-		for(Map.Entry<String, Integer> entry : tokens1.entrySet()) {
-			common += Math.min(entry.getValue(), tokens2.getOrDefault(entry.getKey(), 0));
-		}
-		return size1 + size2 == 0 ? 0 : 2.0 * common / (size1 + size2);
 	}
 }

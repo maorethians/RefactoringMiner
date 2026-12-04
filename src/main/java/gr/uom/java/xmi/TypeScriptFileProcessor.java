@@ -40,6 +40,8 @@ import com.caoccao.javet.swc4j.ast.program.Swc4jAstScript;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstBlockStmt;
 import com.caoccao.javet.swc4j.ast.stmt.Swc4jAstFnDecl;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsMethodSignature;
+import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsCallSignatureDecl;
+import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsConstructSignatureDecl;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsParamProp;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeAnn;
 import com.caoccao.javet.swc4j.ast.ts.Swc4jAstTsTypeParam;
@@ -138,11 +140,18 @@ public class TypeScriptFileProcessor {
 		return false;
 	}
 
-	public void processTypeScriptFile(String filePath, String fileContent, boolean astDiff, Swc4j swc4j) {
-		//skip minified JavaScript files
-		if(isMinified(filePath, fileContent)) {
-			return;
+	//the operations of a code snippet, as the model represents them, i.e., the function wrapping a commented statement
+	public static List<UMLOperation> parseOperations(String filePath, String code) {
+		UMLModel model = new UMLModel(Set.of());
+		new TypeScriptFileProcessor(model).processTypeScriptFile(filePath, code, false, new Swc4j());
+		List<UMLOperation> operations = new ArrayList<UMLOperation>();
+		for(UMLClass umlClass : model.getClassList()) {
+			operations.addAll(umlClass.getOperations());
 		}
+		return operations;
+	}
+
+	public void processTypeScriptFile(String filePath, String fileContent, boolean astDiff, Swc4j swc4j) {
 		try {
 			Swc4jMediaType mediaType = mediaType(filePath);
 			URL specifier = Path.of(filePath).toUri().toURL();
@@ -191,6 +200,9 @@ public class TypeScriptFileProcessor {
 				moduleClass.operations.addAll(moduleContainer.getNestedOperations());
 				moduleClass.attributes.addAll(moduleContainer.getNestedAttributes());
 				moduleClass.getImportedTypes().addAll(moduleContainer.getNestedImports());
+				for(UMLTypeAlias typeAlias : moduleContainer.getTypeAliases()) {
+					moduleClass.addTypeAlias(typeAlias);
+				}
 				umlModel.getClassList().addAll(moduleContainer.getNestedClasses());
 				umlModel.addClass(moduleClass);
 			}
@@ -240,40 +252,40 @@ public class TypeScriptFileProcessor {
 		}
 	}
 
-	public static UMLOperation processFunctionDeclaration(String sourceFolder, String filePath, Swc4jAstFnDecl functionDecl, Map<String,Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className, List<UMLComment> comments) {
+	public static UMLOperation processFunctionDeclaration(String sourceFolder, String filePath, Swc4jAstFnDecl functionDecl, Map<String,Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className, List<UMLComment> comments, List<UMLClass> typeDeclarations) {
 		LocationInfo location = new LocationInfo(sourceFolder, filePath, functionDecl, CodeElementType.METHOD_DECLARATION, fileContent);
 		UMLOperation operation = new UMLOperation(functionDecl.getIdent().getSym(), location, className);
 		operation.setVisibility(Visibility.PRIVATE);
 		Swc4jAstFunction function = functionDecl.getFunction();
-		return processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments);
+		return processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments, typeDeclarations);
 	}
 
-	public static UMLOperation processFunctionDeclaration(String sourceFolder, String filePath, Swc4jAstClassMethod functionDecl, Map<String,Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className, List<UMLComment> comments) {
+	public static UMLOperation processFunctionDeclaration(String sourceFolder, String filePath, Swc4jAstClassMethod functionDecl, Map<String,Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className, List<UMLComment> comments, List<UMLClass> typeDeclarations) {
 		LocationInfo location = new LocationInfo(sourceFolder, filePath, functionDecl, CodeElementType.METHOD_DECLARATION, fileContent);
 		UMLOperation operation = new UMLOperation(memberName(functionDecl.getKey(), fileContent), location, className);
 		operation.setVisibility(Visibility.PRIVATE);
 		Swc4jAstFunction function = functionDecl.getFunction();
-		return processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments);
+		return processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments, typeDeclarations);
 	}
 
-	public static UMLOperation processFunctionDeclaration(String sourceFolder, String filePath, Swc4jAstPrivateMethod functionDecl, Map<String,Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className, List<UMLComment> comments) {
+	public static UMLOperation processFunctionDeclaration(String sourceFolder, String filePath, Swc4jAstPrivateMethod functionDecl, Map<String,Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className, List<UMLComment> comments, List<UMLClass> typeDeclarations) {
 		LocationInfo location = new LocationInfo(sourceFolder, filePath, functionDecl, CodeElementType.METHOD_DECLARATION, fileContent);
 		UMLOperation operation = new UMLOperation(functionDecl.getKey().getName(), location, className);
 		operation.setVisibility(Visibility.PRIVATE);
 		Swc4jAstFunction function = functionDecl.getFunction();
-		return processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments);
+		return processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments, typeDeclarations);
 	}
 
 	public static UMLOperation processFunction(String sourceFolder, String filePath, Swc4jAstFunction function,
 			Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent,
-			UMLOperation operation, List<UMLComment> comments) {
-		return processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments, true);
+			UMLOperation operation, List<UMLComment> comments, List<UMLClass> typeDeclarations) {
+		return processFunction(sourceFolder, filePath, function, activeVariableDeclarations, fileContent, operation, comments, true, typeDeclarations);
 	}
 
 	//leadingComment: whether the function takes the comment in the line before it
 	public static UMLOperation processFunction(String sourceFolder, String filePath, Swc4jAstFunction function,
 			Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent,
-			UMLOperation operation, List<UMLComment> comments, boolean leadingComment) {
+			UMLOperation operation, List<UMLComment> comments, boolean leadingComment, List<UMLClass> typeDeclarations) {
 		TypeScriptOperationBody.processComments(comments, operation, leadingComment);
 		Optional<Swc4jAstTsTypeAnn> returnType = function.getReturnType();
 		if(returnType.isPresent()) {
@@ -306,7 +318,7 @@ public class TypeScriptFileProcessor {
 		}
 		Optional<Swc4jAstBlockStmt> body = function.getBody();
 		if(body.isPresent()) {
-			OperationBody operationBody = new TypeScriptOperationBody(sourceFolder, filePath, body.get(), operation, activeVariableDeclarations, fileContent);
+			OperationBody operationBody = new TypeScriptOperationBody(sourceFolder, filePath, body.get(), operation, activeVariableDeclarations, fileContent, typeDeclarations);
 			operation.setBody(operationBody);
 		}
 		int startSignatureOffset = function.getSpan().getStart();
@@ -319,9 +331,12 @@ public class TypeScriptFileProcessor {
 	}
 
 	public static UMLOperation processConstructor(String sourceFolder, String filePath, Swc4jAstConstructor functionDecl,
-			Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className, List<UMLComment> comments) {
+			Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className, List<UMLComment> comments, List<UMLClass> typeDeclarations) {
 		LocationInfo location = new LocationInfo(sourceFolder, filePath, functionDecl, CodeElementType.METHOD_DECLARATION, fileContent);
 		UMLOperation operation = new UMLOperation(functionDecl.getKey().toString(), location, className);
+		//the constructor of the class, so that it is paired with the constructor of the same class and not moved to another class with a constructor,
+		//i.e., constructor(ipcRenderer, getInitialAutoConnectPreferences) of CompassRendererConnectionStorage was moved to MockDataService (compass 00209272)
+		operation.setConstructor(true);
 		TypeScriptOperationBody.processComments(comments, operation);
 		operation.setVisibility(Visibility.PRIVATE);
 		for(ISwc4jAstParamOrTsParamProp param : functionDecl.getParams()) {
@@ -349,7 +364,7 @@ public class TypeScriptFileProcessor {
 		}
 		Optional<Swc4jAstBlockStmt> body = functionDecl.getBody();
 		if(body.isPresent()) {
-			OperationBody operationBody = new TypeScriptOperationBody(sourceFolder, filePath, body.get(), operation, activeVariableDeclarations, fileContent);
+			OperationBody operationBody = new TypeScriptOperationBody(sourceFolder, filePath, body.get(), operation, activeVariableDeclarations, fileContent, typeDeclarations);
 			operation.setBody(operationBody);
 		}
 		int startSignatureOffset = functionDecl.getSpan().getStart();
@@ -363,16 +378,35 @@ public class TypeScriptFileProcessor {
 
 	public static UMLOperation processFunctionSignature(String sourceFolder, String filePath, Swc4jAstTsMethodSignature methodSignature,
 			Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className) {
+		return processFunctionSignature(sourceFolder, filePath, methodSignature, memberName(methodSignature.getKey(), methodSignature.isComputed(), fileContent),
+				methodSignature.getParams(), methodSignature.getTypeAnn(), methodSignature.getTypeParams(), activeVariableDeclarations, fileContent, className);
+	}
+
+	//the call signatures (i.e., (error: ErrorResponse): void) and construct signatures (i.e., new (x: X): T) of interfaces and type literals,
+	//which have no name, are operations named call and new
+	public static UMLOperation processCallSignature(String sourceFolder, String filePath, Swc4jAstTsCallSignatureDecl callSignature,
+			Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className) {
+		return processFunctionSignature(sourceFolder, filePath, callSignature, "call",
+				callSignature.getParams(), callSignature.getTypeAnn(), callSignature.getTypeParams(), activeVariableDeclarations, fileContent, className);
+	}
+
+	public static UMLOperation processConstructSignature(String sourceFolder, String filePath, Swc4jAstTsConstructSignatureDecl constructSignature,
+			Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className) {
+		return processFunctionSignature(sourceFolder, filePath, constructSignature, "new",
+				constructSignature.getParams(), constructSignature.getTypeAnn(), constructSignature.getTypeParams(), activeVariableDeclarations, fileContent, className);
+	}
+
+	private static UMLOperation processFunctionSignature(String sourceFolder, String filePath, ISwc4jAst methodSignature, String name,
+			List<ISwc4jAstTsFnParam> params, Optional<Swc4jAstTsTypeAnn> returnType, Optional<Swc4jAstTsTypeParamDecl> typeParams,
+			Map<String, Set<VariableDeclaration>> activeVariableDeclarations, String fileContent, String className) {
 		LocationInfo location = new LocationInfo(sourceFolder, filePath, methodSignature, CodeElementType.METHOD_DECLARATION, fileContent);
-		UMLOperation operation = new UMLOperation(memberName(methodSignature.getKey(), methodSignature.isComputed(), fileContent), location, className);
+		UMLOperation operation = new UMLOperation(name, location, className);
 		operation.setVisibility(Visibility.PUBLIC);
-		Optional<Swc4jAstTsTypeAnn> returnType = methodSignature.getTypeAnn();
 		if(returnType.isPresent()) {
 			UMLType type = UMLType.extractTypeObject(sourceFolder, filePath, fileContent, returnType.get().getTypeAnn(), 0);
 			UMLParameter returnParameter = new UMLParameter("return", type, "return", false);
 			operation.addParameter(returnParameter);
 		}
-		Optional<Swc4jAstTsTypeParamDecl> typeParams = methodSignature.getTypeParams();
 		if(typeParams.isPresent()) {
 			List<Swc4jAstTsTypeParam> list = typeParams.get().getParams();
 			for(Swc4jAstTsTypeParam param : list) {
@@ -381,7 +415,7 @@ public class TypeScriptFileProcessor {
 				operation.addTypeParameter(umlTypeParameter);
 			}
 		}
-		for(ISwc4jAstTsFnParam param : methodSignature.getParams()) {
+		for(ISwc4jAstTsFnParam param : params) {
 			ISwc4jAstPat pat = null;
 			if(param instanceof Swc4jAstArrayPat arrayPat) {
 				pat = arrayPat;

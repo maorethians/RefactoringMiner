@@ -1,7 +1,5 @@
 package gr.uom.java.xmi.diff;
 
-import static gr.uom.java.xmi.decomposition.Visitor.METHOD_SIGNATURE_PATTERN;
-import static gr.uom.java.xmi.decomposition.Visitor.stringify;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -13,10 +11,10 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Scanner;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Consumer;
@@ -28,7 +26,6 @@ import com.github.difflib.DiffUtils;
 import com.github.difflib.patch.AbstractDelta;
 import com.github.difflib.patch.Patch;
 import org.apache.commons.lang3.tuple.Pair;
-import org.eclipse.jdt.core.dom.ASTNode;
 import org.refactoringminer.api.Refactoring;
 import org.refactoringminer.api.RefactoringMinerTimedOutException;
 import org.refactoringminer.api.RefactoringType;
@@ -37,7 +34,6 @@ import org.refactoringminer.util.PrefixSuffixUtils;
 
 import gr.uom.java.xmi.Constants;
 import gr.uom.java.xmi.InferredType;
-import gr.uom.java.xmi.JavaFileProcessor;
 import gr.uom.java.xmi.LeafType;
 import gr.uom.java.xmi.LocationInfo;
 import gr.uom.java.xmi.LocationInfo.CodeElementType;
@@ -58,6 +54,7 @@ import gr.uom.java.xmi.UMLOperation;
 import gr.uom.java.xmi.UMLParameter;
 import gr.uom.java.xmi.UMLType;
 import gr.uom.java.xmi.VariableDeclarationContainer;
+import gr.uom.java.xmi.Visibility;
 import gr.uom.java.xmi.decomposition.AbstractCall;
 import gr.uom.java.xmi.decomposition.AbstractCodeFragment;
 import gr.uom.java.xmi.decomposition.AbstractCodeMapping;
@@ -113,6 +110,7 @@ public abstract class UMLAbstractClassDiff {
 	private Set<CandidateAttributeRefactoring> candidateAttributeRenames = new LinkedHashSet<CandidateAttributeRefactoring>();
 	private Set<CandidateMergeVariableRefactoring> candidateAttributeMerges = new LinkedHashSet<CandidateMergeVariableRefactoring>();
 	private Set<CandidateSplitVariableRefactoring> candidateAttributeSplits = new LinkedHashSet<CandidateSplitVariableRefactoring>();
+	private Map<UMLOperationBodyMapper, List<ParameterizeTestRefactoring>> testsParameterizedThroughHelper = new HashMap<>();
 	private Map<Replacement, Set<CandidateAttributeRefactoring>> renameMap = new LinkedHashMap<Replacement, Set<CandidateAttributeRefactoring>>();
 	private Map<MergeVariableReplacement, Set<CandidateMergeVariableRefactoring>> mergeMap = new LinkedHashMap<MergeVariableReplacement, Set<CandidateMergeVariableRefactoring>>();
 	private Map<SplitVariableReplacement, Set<CandidateSplitVariableRefactoring>> splitMap = new LinkedHashMap<SplitVariableReplacement, Set<CandidateSplitVariableRefactoring>>();
@@ -124,7 +122,6 @@ public abstract class UMLAbstractClassDiff {
 	private UMLCommentListDiff commentListDiff;
 	private List<UMLClassDiff> nestedClassDiffList;
 	private static final List<String> collectionAPINames = List.of("get", "add", "contains", "put", "putAll", "addAll", "equals");
-	public static final double BUILDER_STATEMENT_RATIO_THRESHOLD = 0.7;
 	private static final int MAXIMUM_NUMBER_OF_COMPARED_METHODS = 20;
 	public static final double MAX_OPERATION_NAME_DISTANCE = 0.4;
 	public final Constants LANG1;
@@ -481,6 +478,7 @@ public abstract class UMLAbstractClassDiff {
 			if(operationBodyMapper.getOperation1().getNestedClasses().size() > 0 || operationBodyMapper.getOperation2().getNestedClasses().size() > 0) {
 				processNestedClasses(operationBodyMapper.getOperation1(), operationBodyMapper.getOperation2());
 			}
+			operationBodyMapper.diffTypeAliases(operationBodyMapper.getOperation1().getTypeAliases(), operationBodyMapper.getOperation2().getTypeAliases());
 		}
 	}
 
@@ -835,10 +833,19 @@ public abstract class UMLAbstractClassDiff {
 
 	protected abstract void createBodyMappers() throws RefactoringMinerTimedOutException;
 
+	//the next class has a test or a parameterized test with the name of the removed test, other than the given operation
+	private boolean testStillExistsWithItsName(VariableDeclarationContainer removedTest, VariableDeclarationContainer except) {
+		return nextClass.getOperations().stream().anyMatch(op -> !op.equals(except) && op.getName().equals(removedTest.getName()) && (op.isTest() || op.hasParameterizedTestAnnotation()));
+	}
+
 	protected boolean isPartOfMethodMovedToAddedMethod(VariableDeclarationContainer removedOperation, VariableDeclarationContainer addedOperation, UMLOperationBodyMapper operationBodyMapper) {
 		if(removedOperations.size() != addedOperations.size()) {
-			if((removedOperation.hasTestAnnotation() && addedOperation.hasTestAnnotation() && addedOperation.getName().contains(removedOperation.getName())) ||
-					(removedOperation.getJavadoc() != null && removedOperation.getJavadoc().refersToModifiedClass(modelDiff) && addedOperation.getJavadoc() != null && addedOperation.getJavadoc().refersToModifiedClass(modelDiff))) {
+			//a removed test that still exists as a test with its own name became that test, so it is not split into other tests, i.e., testSerializer_registerSchemaVersion_withoutMetadataConfig_succeeds()
+			//-> testSerializer_registerSchemaVersion_withoutMetadataConfig_succeeds(DataFormat dataFormat, Object record), not split into testBuildGSRSerializationFacade_withCompression_succeeds(COMPRESSION compressionType)
+			//and testSerializer_registerSchemaVersion_withMetadataConfig_succeeds(DataFormat dataFormat, Object record), all with Javadoc about the renamed serializer (aws-glue-schema-registry a7017fb7)
+			boolean testStillExists = removedOperation.hasTestAnnotation() && testStillExistsWithItsName(removedOperation, addedOperation);
+			if(!testStillExists && ((removedOperation.hasTestAnnotation() && addedOperation.hasTestAnnotation() && addedOperation.getName().contains(removedOperation.getName())) ||
+					(removedOperation.getJavadoc() != null && removedOperation.getJavadoc().refersToModifiedClass(modelDiff) && addedOperation.getJavadoc() != null && addedOperation.getJavadoc().refersToModifiedClass(modelDiff)))) {
 				List<AbstractCall> removedOperationInvocations = removedOperation.getAllOperationInvocations();
 				List<AbstractCall> addedOperationInvocations = addedOperation.getAllOperationInvocations();
 				Set<AbstractCall> movedInvocations = new LinkedHashSet<AbstractCall>(removedOperationInvocations);
@@ -1583,7 +1590,9 @@ public abstract class UMLAbstractClassDiff {
 		List<Refactoring> originalRefactorings = new ArrayList<Refactoring>(this.refactorings);
 		List<Refactoring> refactorings = new ArrayList<Refactoring>(this.refactorings);
 		if(!originalClass.getTypeDeclarationKind().equals(nextClass.getTypeDeclarationKind())) {
-			boolean anonymousToClass = originalClass.getTypeDeclarationKind().endsWith("class") && nextClass.getTypeDeclarationKind().endsWith("class");
+			//an object literal replaced with a module-level object, i.e., traverse(node, { enter: function (node) {...} }) and var traverser = { enter: function (node) {...} };
+			boolean anonymousToClass = originalClass.getTypeDeclarationKind().endsWith("class") && (nextClass.getTypeDeclarationKind().endsWith("class") ||
+					(originalClass instanceof UMLAnonymousClass && nextClass.getTypeDeclarationKind().equals("object") && PathFileUtils.isTypeScriptFile(nextClass.getSourceFile())));
 			if(!anonymousToClass) {
 				ChangeTypeDeclarationKindRefactoring ref = new ChangeTypeDeclarationKindRefactoring(originalClass.getTypeDeclarationKind(), nextClass.getTypeDeclarationKind(), originalClass, nextClass);
 				refactorings.add(ref);
@@ -1591,6 +1600,11 @@ public abstract class UMLAbstractClassDiff {
 		}
 		for(UMLOperationBodyMapper mapper : operationBodyMapperList) {
 			processMapperRefactorings(mapper, refactorings);
+		}
+		//the classes declared in the bodies of the matched operations, whose mappers are processed by their own class diffs,
+		//i.e., class CountingObserver(chargefw.CalculationObserver) declared in def test_observer_receives_parallel_target_progress()
+		for(UMLClassDiff nestedClassDiff : nestedClassDiffList) {
+			refactorings.addAll(nestedClassDiff.getRefactorings());
 		}
 		//the attributes of this class referenced in the initializers of other attributes, i.e., in an anonymous class or lambda assigned to an attribute
 		for(UMLAttributeDiff attributeDiff : attributeDiffList) {
@@ -1634,6 +1648,13 @@ public abstract class UMLAbstractClassDiff {
 					MergeAttributeRefactoring ref = new MergeAttributeRefactoring(mergedAttributes, a2, getOriginalClassName(), getNextClassName(), set);
 					if(!refactorings.contains(ref)) {
 						refactorings.add(ref);
+						//the declarations of all merged attributes are matched with the declaration of the new attribute, i.e., mergeInPlaceResults and mergeNotInPlaceResults with mergeResults in SortsTiming
+						for(UMLAttribute mergedAttribute : mergedAttributes) {
+							UMLAttributeDiff attributeDiff = new UMLAttributeDiff(mergedAttribute, a2, this, modelDiff);
+							if(!attributeDiffList.contains(attributeDiff)) {
+								attributeDiffList.add(attributeDiff);
+							}
+						}
 						break;//it's not necessary to repeat the same process for all candidates in the set
 					}
 				}
@@ -1964,6 +1985,13 @@ public abstract class UMLAbstractClassDiff {
 			else {
 				refactorings.add(newRefactoring);
 			}
+		}
+		//the mapper of a tentative move handed to this class diff has no class diff, so its own refactorings cannot report the parameterized test,
+		//i.e., test3ThatErasureOfSingleExperimentsWorks() -> testThatErasureOfSingleExperimentsWorks(dbConfig, config, experimentRunnerMethod) of ExperimentRunnerBasicTest (AILibs e0b602a5)
+		UMLOperation test = mapper.getOperation1(), parameterizedTest = mapper.getOperation2();
+		if(mapper.getClassDiff() == null && test != null && parameterizedTest != null && parameterizedByPairing(test, parameterizedTest) &&
+				refactorings.stream().noneMatch(r -> r instanceof ParameterizeTestRefactoring parameterize && parameterize.getParameterizedTestOperation().equals(parameterizedTest))) {
+			refactorings.add(new ParameterizeTestRefactoring(mapper, migratedTest(test)));
 		}
 		processCandidateAttributeRenames(mapper.getCandidateAttributeRenames(), refactorings);
 		for(CandidateMergeVariableRefactoring candidate : mapper.getCandidateAttributeMerges()) {
@@ -2975,7 +3003,7 @@ public abstract class UMLAbstractClassDiff {
 		return false;
 	}
 
-	private List<Pair<UMLOperation, UMLOperation>> operationAlignment(List<UMLOperation> removedOperations, List<UMLOperation> addedOperations) {
+	private List<Pair<UMLOperation, UMLOperation>> operationAlignment(List<UMLOperation> removedOperations, List<UMLOperation> addedOperations, Set<UMLOperation> commentedOutOperations) {
 		List<Pair<UMLOperation, UMLOperation>> pairs = new ArrayList<Pair<UMLOperation,UMLOperation>>();
 		if(originalClass.isTestClass() || nextClass.isTestClass()) {
 			return pairs;
@@ -2984,6 +3012,9 @@ public abstract class UMLAbstractClassDiff {
 			for(UMLOperation removedOperation : removedOperations) {
 				List<UMLOperation> matchingOperations = new ArrayList<UMLOperation>();
 				for(UMLOperation addedOperation : addedOperations) {
+					if(commentedOutOperation(removedOperation, addedOperation, commentedOutOperations)) {
+						continue;
+					}
 					if(matchCondition(removedOperation, addedOperation)) {
 						if(removedOperation.isConstructor() && addedOperation.isConstructor()) {
 							if(removedOperation.equalParameterTypes(addedOperation))
@@ -2996,7 +3027,7 @@ public abstract class UMLAbstractClassDiff {
 				}
 				if(matchingOperations.size() == 0) {
 					for(UMLOperation addedOperation : addedOperations) {
-						if(matchConditionDifferentNumberOfParameters(removedOperation, addedOperation)) {
+						if(!commentedOutOperation(removedOperation, addedOperation, commentedOutOperations) && matchConditionDifferentNumberOfParameters(removedOperation, addedOperation)) {
 							matchingOperations.add(addedOperation);
 						}
 					}
@@ -3010,6 +3041,9 @@ public abstract class UMLAbstractClassDiff {
 			for(UMLOperation addedOperation : addedOperations) {
 				List<UMLOperation> matchingOperations = new ArrayList<UMLOperation>();
 				for(UMLOperation removedOperation : removedOperations) {
+					if(commentedOutOperation(removedOperation, addedOperation, commentedOutOperations)) {
+						continue;
+					}
 					if(matchCondition(removedOperation, addedOperation)) {
 						if(removedOperation.getBodyHashCode() == addedOperation.getBodyHashCode() && matchingOperations.size() > 0 && matchingOperations.get(0).delegatesTo(removedOperation, this, modelDiff) != null)
 							continue;
@@ -3024,7 +3058,7 @@ public abstract class UMLAbstractClassDiff {
 				}
 				if(matchingOperations.size() == 0) {
 					for(UMLOperation removedOperation : removedOperations) {
-						if(matchConditionDifferentNumberOfParameters(removedOperation, addedOperation)) {
+						if(!commentedOutOperation(removedOperation, addedOperation, commentedOutOperations) && matchConditionDifferentNumberOfParameters(removedOperation, addedOperation)) {
 							matchingOperations.add(removedOperation);
 						}
 					}
@@ -3222,8 +3256,20 @@ public abstract class UMLAbstractClassDiff {
 			removedOperations.removeAll(removedOperationsToBeRemoved);
 			addedOperations.removeAll(addedOperationsToBeRemoved);
 		}
-		List<Pair<UMLOperation, UMLOperation>> pairs = operationAlignment(removedOperations, addedOperations);
-		if(pairs.size() == Math.min(removedOperations.size(), addedOperations.size()) && !conflictingPairs(pairs)) {
+		//the removed operations commented out in the next class are matched in any phase only with an added operation with the same name, written next to the old version
+		Set<UMLOperation> commentedOutOperations = new LinkedHashSet<>();
+		List<UMLOperation> removedOperationsToAlign = new ArrayList<>();
+		for(UMLOperation removedOperation : removedOperations) {
+			if(isCommentedOut(removedOperation)) {
+				commentedOutOperations.add(removedOperation);
+				if(!sameNameOperation(removedOperation, addedOperations)) {
+					continue;
+				}
+			}
+			removedOperationsToAlign.add(removedOperation);
+		}
+		List<Pair<UMLOperation, UMLOperation>> pairs = operationAlignment(removedOperationsToAlign, addedOperations, commentedOutOperations);
+		if(pairs.size() == Math.min(removedOperationsToAlign.size(), addedOperations.size()) && !conflictingPairs(pairs)) {
 			consistentMethodInvocationRenames = findConsistentMethodInvocationRenames();
 			Set<VariableDeclarationContainer> removedOperationsToBeRemoved = new LinkedHashSet<>();
 			Set<VariableDeclarationContainer> addedOperationsToBeRemoved = new LinkedHashSet<>();
@@ -3311,21 +3357,19 @@ public abstract class UMLAbstractClassDiff {
 			Set<VariableDeclarationContainer> removedOperationsToBeRemoved = new LinkedHashSet<>();
 			for(Iterator<UMLOperation> removedOperationIterator = removedOperations.iterator(); removedOperationIterator.hasNext();) {
 				UMLOperation removedOperation = removedOperationIterator.next();
-				if(isCommentedOut(removedOperation)) {
-					continue;
-				}
-				double removedOperationBuilderStatementRatio = removedOperation.builderStatementRatio();
 				TreeSet<UMLOperationBodyMapper> mapperSet = new TreeSet<UMLOperationBodyMapper>();
 				for(Iterator<UMLOperation> addedOperationIterator = addedOperations.iterator(); addedOperationIterator.hasNext();) {
 					UMLOperation addedOperation = addedOperationIterator.next();
+					if(commentedOutOperation(removedOperation, addedOperation, commentedOutOperations)) {
+						continue;
+					}
 					if((removedOperation.hasTestAnnotation() && addedOperation.getAnnotations().isEmpty()) ||
 							(addedOperation.hasTestAnnotation() && removedOperation.getAnnotations().isEmpty())) {
 						// exclude case of JUnit 3 to JUnit 4 migration
 						if(!junit3Migration)
 							continue;
 					}
-					if(!containsMapperForOperation1(removedOperation) && !containsMapperForOperation2(addedOperation) && !existingMapperDelegatesToAddedOperation(addedOperation) &&
-							removedOperationBuilderStatementRatio < BUILDER_STATEMENT_RATIO_THRESHOLD && addedOperation.builderStatementRatio() < BUILDER_STATEMENT_RATIO_THRESHOLD) {
+					if(!containsMapperForOperation1(removedOperation) && !containsMapperForOperation2(addedOperation) && !existingMapperDelegatesToAddedOperation(addedOperation)) {
 						int maxDifferenceInPosition;
 						if(removedOperation.hasTestAnnotation() && addedOperation.hasTestAnnotation()) {
 							maxDifferenceInPosition = Math.abs(removedOperations.size() - addedOperations.size());
@@ -3601,18 +3645,19 @@ public abstract class UMLAbstractClassDiff {
 			Set<VariableDeclarationContainer> addedOperationsToBeRemoved = new LinkedHashSet<>();
 			for(Iterator<UMLOperation> addedOperationIterator = addedOperations.iterator(); addedOperationIterator.hasNext();) {
 				UMLOperation addedOperation = addedOperationIterator.next();
-				double addedOperationBuilderStatementRatio = addedOperation.builderStatementRatio();
 				TreeSet<UMLOperationBodyMapper> mapperSet = new TreeSet<UMLOperationBodyMapper>();
 				for(Iterator<UMLOperation> removedOperationIterator = removedOperations.iterator(); removedOperationIterator.hasNext();) {
 					UMLOperation removedOperation = removedOperationIterator.next();
+					if(commentedOutOperation(removedOperation, addedOperation, commentedOutOperations)) {
+						continue;
+					}
 					if((removedOperation.hasTestAnnotation() && addedOperation.getAnnotations().isEmpty()) ||
 							(addedOperation.hasTestAnnotation() && removedOperation.getAnnotations().isEmpty())) {
 						// exclude case of JUnit 3 to JUnit 4 migration
 						if(!junit3Migration)
 							continue;
 					}
-					if(!containsMapperForOperation1(removedOperation) && !containsMapperForOperation2(addedOperation) &&
-							removedOperation.builderStatementRatio() < BUILDER_STATEMENT_RATIO_THRESHOLD && addedOperationBuilderStatementRatio < BUILDER_STATEMENT_RATIO_THRESHOLD) {
+					if(!containsMapperForOperation1(removedOperation) && !containsMapperForOperation2(addedOperation)) {
 						int maxDifferenceInPosition;
 						if(removedOperation.hasTestAnnotation() && addedOperation.hasTestAnnotation()) {
 							maxDifferenceInPosition = Math.abs(removedOperations.size() - addedOperations.size());
@@ -3833,12 +3878,56 @@ public abstract class UMLAbstractClassDiff {
 		}
 	}
 
+	//a removed test paired with several parameterized tests leaves a target when another target is closer to it on both sides: it keeps every method call of the removed test
+	//the target keeps, it adds no method call the target does not add, and it is closer on one side, i.e., greaterThan() calling constraint.greaterThan(100) and isTrue()
+	//leaves invalidLessThan(int value) calling lessThan instead of greaterThan for invalidGreaterThan(int value), while it stays with validGreaterThan(int value) (yavi 44199198),
+	//and testBasicMovement() stays with testBasicMove(...), although testCollidingMoveBlock(...) also keeps the calls testBasicMove(...) loses, since it adds collision calls (litiengine 5c20ffa6);
+	//the parameterized test with the name of the removed test always stays, and a test that is not parameterized is not a candidate next to a parameterized one
+	private static void keepTargetsWithClosestCalls(Set<UMLOperationBodyMapper> mappers) {
+		//per removed test, the method calls of the removed test each target loses and the method calls each target adds
+		Map<VariableDeclarationContainer, Map<UMLOperationBodyMapper, List<Set<String>>>> callDifferencesByRemovedTest = new LinkedHashMap<>();
+		for(UMLOperationBodyMapper mapper : mappers) {
+			if(!(mapper.getContainer2() instanceof UMLOperation operation2) || !operation2.hasParameterizedTestAnnotation()) {
+				continue;
+			}
+			Set<String> calls1 = new HashSet<>();
+			for(AbstractCall call : mapper.getContainer1().getAllOperationInvocations()) {
+				calls1.add(call.getName());
+			}
+			Set<String> calls2 = new HashSet<>();
+			for(AbstractCall call : mapper.getContainer2().getAllOperationInvocations()) {
+				calls2.add(call.getName());
+			}
+			Set<String> lostCalls = new HashSet<>(calls1);
+			lostCalls.removeAll(calls2);
+			Set<String> addedCalls = new HashSet<>(calls2);
+			addedCalls.removeAll(calls1);
+			callDifferencesByRemovedTest.computeIfAbsent(mapper.getContainer1(), k -> new LinkedHashMap<>()).put(mapper, List.of(lostCalls, addedCalls));
+		}
+		for(Map.Entry<VariableDeclarationContainer, Map<UMLOperationBodyMapper, List<Set<String>>>> removedTest : callDifferencesByRemovedTest.entrySet()) {
+			Map<UMLOperationBodyMapper, List<Set<String>>> differences = removedTest.getValue();
+			mappers.removeIf(mapper -> mapper.getContainer1().equals(removedTest.getKey()) && !mapper.getContainer1().getName().equals(mapper.getContainer2().getName()) &&
+					(!differences.containsKey(mapper) || differences.values().stream().anyMatch(other -> closerOnBothSides(other, differences.get(mapper)))));
+		}
+	}
+
+	private static boolean closerOnBothSides(List<Set<String>> differences, List<Set<String>> otherDifferences) {
+		Set<String> lostCalls = differences.get(0), addedCalls = differences.get(1);
+		Set<String> otherLostCalls = otherDifferences.get(0), otherAddedCalls = otherDifferences.get(1);
+		return otherLostCalls.containsAll(lostCalls) && otherAddedCalls.containsAll(addedCalls) &&
+				(otherLostCalls.size() > lostCalls.size() || otherAddedCalls.size() > addedCalls.size());
+	}
+
 	private void checkForParameterizedTest(List<UMLOperation> removedOperations, List<UMLOperation> addedOperations,
 			UMLOperation addedOperation, TreeSet<UMLOperationBodyMapper> mapperSet,
 			boolean firstMapperWithIdenticalMethodName, List<List<String>> parameterValues,
 			Consumer<UMLOperationBodyMapper> removedOperationHandler,
 			Runnable addedOperationHandler)
 			throws RefactoringMinerTimedOutException {
+		//the number of candidates before the pruning tells whether the removed test had a single candidate
+		int candidates = mapperSet.size();
+		mapperSet = new TreeSet<>(mapperSet);
+		keepTargetsWithClosestCalls(mapperSet);
 		Set<UMLOperationBodyMapper> filteredMapperSet = new LinkedHashSet<UMLOperationBodyMapper>();
 		int mappersWithIdenticalRightSide = 0;
 		for(UMLOperationBodyMapper mapper : mapperSet) {
@@ -3867,14 +3956,12 @@ public abstract class UMLAbstractClassDiff {
 			//i.e., testReadCharArray() is parameterized as testReadCharArray(Class<Throwable> clazz), not merged into testReady(Class<Throwable> clazz),
 			//while the removed testTestFileRelativePath_1() is merged into testTestFileRelativePath(String s), and the test quants() into quantsNearBlack(int yCode)
 			//next to the helper quants(String name, int yCode)
-			if(!mapper.getContainer1().getName().equals(mapper.getContainer2().getName()) &&
-					nextClass.getOperations().stream().anyMatch(op -> !op.equals(mapper.getContainer2()) && op.getName().equals(mapper.getContainer1().getName()) &&
-							(op.isTest() || op.hasParameterizedTestAnnotation()))) {
+			if(!mapper.getContainer1().getName().equals(mapper.getContainer2().getName()) && testStillExistsWithItsName(mapper.getContainer1(), mapper.getContainer2())) {
 				continue;
 			}
 			Set<String> commonTokens = new LinkedHashSet<>();
-			String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(mapper.getContainer1().getName());
-			String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(mapper.getContainer2().getName());
+			String[] tokens1 = LeafType.splitCamelCase(mapper.getContainer1().getName());
+			String[] tokens2 = LeafType.splitCamelCase(mapper.getContainer2().getName());
 			if(tokens1.length >= 1 && tokens2.length >= 1 && tokens1[0].contains("_") && tokens2[0].contains("_")) {
 				tokens1 = mapper.getContainer1().getName().split("_");
 				tokens2 = mapper.getContainer2().getName().split("_");
@@ -3990,7 +4077,8 @@ public abstract class UMLAbstractClassDiff {
 		}
 		UMLOperation previouslyRemovedOperation = null;
 		for(UMLOperationBodyMapper mapper : filteredMapperSet2) {
-			if(mapper.getOperation1().isLifecycleMethod() || mapper.getOperation2().isLifecycleMethod()) {
+			//a private method is never a test of JUnit or TestNG, i.e., the helper prepareExistingServiceBindings() is not parameterized as testHandleApplicationEnv(...) (multiapps-controller 3f729b51)
+			if(mapper.getOperation1().isLifecycleMethod() || mapper.getOperation2().isLifecycleMethod() || mapper.getOperation1().getVisibility() == Visibility.PRIVATE) {
 				continue;
 			}
 			//a removed test with parameters was already data-driven, i.e., the JUnit 4 theory testParamGradlines(Tuple<String,String> cmd, int gradlines) -> testParamGradlines(Tuple<String,String> cmd),
@@ -4007,11 +4095,14 @@ public abstract class UMLAbstractClassDiff {
 			}
 			//check for JUnit migration from @Parameterized.Parameters to @ParameterizedTest
 			mapDataProviderValues(refactoring, addedOperation, removedOperations);
-			if(mapperSet.size() == 1 || (firstMapperWithIdenticalMethodName && filteredMapperSet2.size() == 1)) {
+			if(candidates == 1 || (firstMapperWithIdenticalMethodName && filteredMapperSet2.size() == 1)) {
 				this.addOperationBodyMapper(mapper);
 			}
 		}
-		if(overallMaxMatchingTestParameters > -1 || mapperSet.size() == 1 || (firstMapperWithIdenticalMethodName && filteredMapperSet2.size() == 1)) {
+		//the parameterized test is taken only when it is paired, since another removed test may become it, i.e., testValueTargetValueToUpValueConversion() is not paired with
+		//the first parameterized test testKeyConversion() was compared with, but with testValueTargetValueToUpValueConversion(String key, String value) (beacon-chain-java 9a4aac2a)
+		if((overallMaxMatchingTestParameters > -1 || candidates == 1 || (firstMapperWithIdenticalMethodName && filteredMapperSet2.size() == 1)) &&
+				filteredMapperSet2.stream().anyMatch(mapper -> mapper.getContainer2().equals(addedOperation))) {
 			addedOperationHandler.run();
 		}
 	}
@@ -4025,8 +4116,13 @@ public abstract class UMLAbstractClassDiff {
 	//or a class declaring a JUnit 4 rule re-running every test once per value, i.e., @Rule CoordinateSystem2DTestRule replaced with @ParameterizedTest @EnumSource(CoordinateSystem2D.class),
 	//so its port to a JUnit 5 @ParameterizedTest migrates the parameterized test instead of introducing one
 	private boolean alreadyDataDriven(UMLOperation operation) {
+		return alreadyDataDriven(operation, modelDiff, originalClass);
+	}
+
+	//the model diff, or the original class when there is no model diff, resolves the class of the test
+	private static boolean alreadyDataDriven(UMLOperation operation, UMLModelDiff modelDiff, UMLAbstractClass originalClass) {
 		UMLAbstractClass umlClass = modelDiff != null ? modelDiff.findClassInParentModel(operation.getClassName()) : null;
-		if(umlClass == null && originalClass.getName().equals(operation.getClassName())) {
+		if(umlClass == null && originalClass != null && originalClass.getName().equals(operation.getClassName())) {
 			umlClass = originalClass;
 		}
 		//the constructor of an abstract base test may take the values its subclasses pass with super(...), so only the class declaring the test is checked
@@ -4052,7 +4148,7 @@ public abstract class UMLAbstractClassDiff {
 					}
 				}
 			}
-			if(modelDiff != null && rerunsTestsWithRule(umlClass)) {
+			if(modelDiff != null && rerunsTestsWithRule(umlClass, modelDiff)) {
 				return true;
 			}
 			UMLType superclass = umlClass.getSuperclass();
@@ -4076,20 +4172,24 @@ public abstract class UMLAbstractClassDiff {
 	//a JUnit 5 @Test cannot receive test data: its parameters are resolved by extensions, i.e., @TempDir Path tempDir or VertxTestContext testContext,
 	//unlike the parameters of a JUnit 4 theory or of a test run by JUnitParams or junit-dataprovider
 	private boolean junit5Test(UMLOperation operation) {
+		return junit5Test(operation, modelDiff, originalClass);
+	}
+
+	private static boolean junit5Test(UMLOperation operation, UMLModelDiff modelDiff, UMLAbstractClass originalClass) {
 		for(UMLAnnotation annotation : operation.getAnnotations()) {
 			if(annotation.getTypeName().equals("org.junit.jupiter.api.Test")) {
 				return true;
 			}
 		}
 		UMLAbstractClass umlClass = modelDiff != null ? modelDiff.findClassInParentModel(operation.getClassName()) : null;
-		if(umlClass == null && originalClass.getName().equals(operation.getClassName())) {
+		if(umlClass == null && originalClass != null && originalClass.getName().equals(operation.getClassName())) {
 			umlClass = originalClass;
 		}
 		return umlClass != null && umlClass.imports("org.junit.jupiter.api.Test");
 	}
 
 	//a @Rule or @ClassRule field whose rule class (in the old code) evaluates the wrapped statement in a loop, so the tests run once per value
-	private boolean rerunsTestsWithRule(UMLAbstractClass umlClass) {
+	private static boolean rerunsTestsWithRule(UMLAbstractClass umlClass, UMLModelDiff modelDiff) {
 		for(UMLAttribute attribute : umlClass.getAttributes()) {
 			boolean rule = false;
 			for(UMLAnnotation annotation : attribute.getAnnotations()) {
@@ -4483,56 +4583,116 @@ public abstract class UMLAbstractClassDiff {
 	//a removed test calling a helper with the values of each case, when the helper became the parameterized test and the calls the rows of its provider,
 	//i.e., All() { this.All(Linq.singleton(0), isEvenFunc, true); ... } with the helper All(source, predicate, expected) -> @ParameterizedTest @MethodSource("All_TestData") All(source, predicate, expected),
 	//where All_TestData() { argsList.add(Linq.singleton(0), isEvenFunc, true); ... }, so the statements of the removed test are mapped to the provider, not to the parameterized test mapped from the helper
-	protected void checkForTestsParameterizedThroughHelper(List<UMLOperation> removedOperations) throws RefactoringMinerTimedOutException {
-		Set<UMLOperation> parameterizedTests = new LinkedHashSet<>();
-		for(UMLOperationBodyMapper helperMapper : new ArrayList<>(operationBodyMapperList)) {
-			UMLOperation helper = helperMapper.getOperation1();
-			UMLOperation parameterizedTest = helperMapper.getOperation2();
-			if(helper == null || parameterizedTest == null || !parameterizedTest.hasParameterizedTestAnnotation() ||
-					helper.isTest() || helper.hasParameterizedTestAnnotation() || parameterizedTest.getParameterNameList().isEmpty()) {
+	//the tests parameterized through the helper of a mapper, computed once per mapper, as the refactorings of a mapper can be derived more than once
+	public List<ParameterizeTestRefactoring> testsParameterizedThroughHelper(UMLOperationBodyMapper helperMapper) throws RefactoringMinerTimedOutException {
+		List<ParameterizeTestRefactoring> found = testsParameterizedThroughHelper.get(helperMapper);
+		if(found == null) {
+			found = findTestsParameterizedThroughHelper(helperMapper);
+			testsParameterizedThroughHelper.put(helperMapper, found);
+		}
+		return found;
+	}
+
+	private List<ParameterizeTestRefactoring> findTestsParameterizedThroughHelper(UMLOperationBodyMapper helperMapper) throws RefactoringMinerTimedOutException {
+		List<ParameterizeTestRefactoring> found = new ArrayList<>();
+		UMLOperation helper = helperMapper.getOperation1();
+		UMLOperation parameterizedTest = helperMapper.getOperation2();
+		if(helper == null || parameterizedTest == null || !parameterizedTest.hasParameterizedTestAnnotation() ||
+				helper.isTest() || helper.hasParameterizedTestAnnotation() || parameterizedTest.getParameterNameList().isEmpty()) {
+			return found;
+		}
+		List<UMLOperation> parameterizedTests = new ArrayList<>();
+		List<List<String>> rows = null;
+		for(UMLOperation removedOperation : removedOperations) {
+			if(!removedOperation.isTest() || !removedOperation.getParameterNameList().isEmpty()) {
 				continue;
 			}
-			List<List<String>> rows = null;
-			for(UMLOperation removedOperation : removedOperations) {
-				if(!removedOperation.isTest() || !removedOperation.getParameterNameList().isEmpty()) {
-					continue;
+			List<AbstractCall> helperCalls = new ArrayList<>();
+			for(AbstractCall call : removedOperation.getAllOperationInvocations()) {
+				if(call.matchesOperation(helper, removedOperation, this, modelDiff)) {
+					helperCalls.add(call);
 				}
-				List<AbstractCall> helperCalls = new ArrayList<>();
-				for(AbstractCall call : removedOperation.getAllOperationInvocations()) {
-					if(call.matchesOperation(helper, removedOperation, this, modelDiff)) {
-						helperCalls.add(call);
-					}
-				}
-				if(helperCalls.isEmpty()) {
-					continue;
-				}
-				if(rows == null) {
-					rows = getParameterValues(parameterizedTest);
-				}
-				UMLOperation provider = providerOf(parameterizedTest);
-				//the removed test iterated the provider itself, i.e., for(Object[] data : TestData()) this.Any((IEnumerable<Integer>) data[0], (boolean) data[1])
-				boolean iteratesProvider = provider != null && removedOperation.getAllOperationInvocations().stream().anyMatch(call -> call.getName().equals(provider.getName()));
-				if(!iteratesProvider && !rows.isEmpty() && !callsWithRowValues(helperCalls, rows, removedOperation, originalClass)) {
-					continue;
-				}
-				UMLOperationBodyMapper mapper = new UMLOperationBodyMapper(removedOperation, parameterizedTest, this);
-				//the body of the parameterized test is mapped from the helper
-				mapper.removeAllMappings(new LinkedHashSet<>(mapper.getMappings()));
-				ParameterizeTestRefactoring refactoring = new ParameterizeTestRefactoring(mapper, alreadyDataDriven(removedOperation));
-				if(provider != null && !iteratesProvider) {
-					UMLOperationBodyMapper providerMapper = new UMLOperationBodyMapper(removedOperation, provider, this);
-					//the provider merges the values of the removed tests calling their helpers with the same rows, i.e., All() and AllRunOnce() into All_TestData()
-					for(AbstractCodeMapping mapping : providerMapper.getMappings()) {
-						mapper.addMapping(mapping);
-					}
-					mapHelperCallsToRows(mapper, helperCalls, provider);
-					refactoring.setDataProvider(removedOperation, provider);
-				}
-				refactorings.add(refactoring);
-				parameterizedTests.add(removedOperation);
 			}
+			if(helperCalls.isEmpty()) {
+				continue;
+			}
+			if(rows == null) {
+				rows = getParameterValues(parameterizedTest);
+			}
+			UMLOperation provider = providerOf(parameterizedTest);
+			//the removed test iterated the provider itself, i.e., for(Object[] data : TestData()) this.Any((IEnumerable<Integer>) data[0], (boolean) data[1])
+			boolean iteratesProvider = provider != null && removedOperation.getAllOperationInvocations().stream().anyMatch(call -> call.getName().equals(provider.getName()));
+			if(!iteratesProvider && !rows.isEmpty() && !callsWithRowValues(helperCalls, rows, removedOperation, originalClass)) {
+				continue;
+			}
+			UMLOperationBodyMapper mapper = new UMLOperationBodyMapper(removedOperation, parameterizedTest, this);
+			//the body of the parameterized test is mapped from the helper
+			mapper.removeAllMappings(new LinkedHashSet<>(mapper.getMappings()));
+			ParameterizeTestRefactoring refactoring = new ParameterizeTestRefactoring(mapper, alreadyDataDriven(removedOperation));
+			if(provider != null && !iteratesProvider) {
+				UMLOperationBodyMapper providerMapper = new UMLOperationBodyMapper(removedOperation, provider, this);
+				//the provider merges the values of the removed tests calling their helpers with the same rows, i.e., All() and AllRunOnce() into All_TestData()
+				for(AbstractCodeMapping mapping : providerMapper.getMappings()) {
+					mapper.addMapping(mapping);
+				}
+				mapHelperCallsToRows(mapper, helperCalls, provider);
+				refactoring.setDataProvider(removedOperation, provider);
+			}
+			found.add(refactoring);
+			parameterizedTests.add(removedOperation);
 		}
 		removedOperations.removeAll(parameterizedTests);
+		return found;
+	}
+
+	//a parameterize test refactoring of the class already reports the parameterized test
+	public boolean parameterizedTestReported(UMLOperation parameterizedTest) {
+		for(Refactoring refactoring : refactorings) {
+			if(refactoring instanceof ParameterizeTestRefactoring parameterize && parameterize.getParameterizedTestOperation().equals(parameterizedTest)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//a test becoming a parameterized test with the same name, or in another class with a name sharing a token, whichever step paired them, i.e., @Test emptyArgCases() of the @Nested class
+	//ArgCheckerTest.CheckNotEmptyTest -> @ParameterizedTest @ValueSource(...) emptyArgCases(String emptyArg) of ArgCheckerTest (triplea 1066672f), testNewImage() -> createNewComposition(FillType) of NewImageTest (Pixelitor 1e253f71),
+	//or singleChannelStorage_itemInSpoke_item() of SingleItemStorageTest -> bothChannelStorage_itemInSpoke_item(ChannelType) of StorageTest, merging SingleItemStorageTest, BatchItemStorageTest and BothItemStorageTest (flightstats/hub 31582e2d)
+	public static boolean parameterizedByPairing(UMLOperation test, UMLOperation parameterizedTest) {
+		boolean otherClass = !test.getClassName().equals(parameterizedTest.getClassName()) || !test.getLocationInfo().getFilePath().equals(parameterizedTest.getLocationInfo().getFilePath());
+		return testParameterizedInto(test, parameterizedTest) && (test.getName().equals(parameterizedTest.getName()) || (otherClass && commonNameToken(test, parameterizedTest)));
+	}
+
+	//a test becoming a test parameterized by a source annotation, i.e., @Test emptyArgCases() -> @ParameterizedTest @ValueSource(...) emptyArgCases(String emptyArg)
+	public static boolean testParameterizedInto(UMLOperation test, UMLOperation parameterizedTest) {
+		return test.hasTestAnnotation() && !test.hasParameterizedTestAnnotation() && parameterizedTest.hasParameterizedTestAnnotation() &&
+				!test.isLifecycleMethod() && !parameterizedTest.isLifecycleMethod() && test.getVisibility() != Visibility.PRIVATE &&
+				parameterizedTest.getAnnotations().stream().anyMatch(a -> SourceAnnotation.isSourceAnnotation(a) || SourceAnnotation.isCustomSourceAnnotation(a));
+	}
+
+	//the names of the tests share a token, as the tests merged into a parameterized test of the same class, i.e., testNewImage() -> createNewComposition(FillType) (Pixelitor 1e253f71),
+	//unlike parsingShouldFailIfTlsDisableClientAuthenticationHasAValue() -> missingRequiredParamShowsAppropriateError(String) (ethsigner 989241dd)
+	public static boolean commonNameToken(UMLOperation test, UMLOperation parameterizedTest) {
+		String[] tokens1 = LeafType.splitCamelCase(test.getName());
+		String[] tokens2 = LeafType.splitCamelCase(parameterizedTest.getName());
+		for(String token1 : tokens1) {
+			for(String token2 : tokens2) {
+				//case-insensitive startsWith, since testNewImage splits into New, while newImage splits into new
+				if(token1.regionMatches(true, 0, token2, 0, token2.length())) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	//a test with parameters or in a data-driven class was already parameterized, so its port to a @ParameterizedTest migrates it
+	public boolean migratedTest(UMLOperation test) {
+		return migratedTest(test, modelDiff, originalClass);
+	}
+
+	public static boolean migratedTest(UMLOperation test, UMLModelDiff modelDiff, UMLAbstractClass originalClass) {
+		return alreadyDataDriven(test, modelDiff, originalClass) || (!test.getParameterNameList().isEmpty() && !junit5Test(test, modelDiff, originalClass));
 	}
 
 	//each call to the helper is mapped to the statement adding a row with the same values, as the call and the row differ in the name and the expression of the call,
@@ -4648,25 +4808,22 @@ public abstract class UMLAbstractClassDiff {
 	}
 
 	//a test parameterized with values that cannot be read, i.e., the objects created by its provider in @MethodSource("encodingProviders") test(EncodingProvider encodingProvider),
-	//when it has a source annotation and uses each of its new parameters in its body, so the parameterization is reported without the links to the values,
+	//when it has a source annotation, so the parameterization is reported without the links to the values, even if its body does not use every new parameter,
+	//i.e., the port of a JUnit 4 Parameterized test receiving every value of the former @Parameter fields, testValidateDiskWithSnapshots(disk, sd, isValidForCloned, isValidForNew, isValidForSnapshots)
+	//using only disk, sd and isValidForSnapshots (ovirt-engine 6dfe2277), the backend of testCsv(Nd4jBackend backend) only selecting the runtime (deeplearning4j ad4f4709),
+	//or the testCaseName of @ParameterizedTest(name = "{0}") only naming the run (cloudbreak f1b65767),
 	//but not a test that already had these parameters, i.e., the JUnit 4 theory quotaDependencyTest(ActionType actionType) -> quotaDependency(ActionType actionType)
 	private boolean parameterizedWithUnreadableValues(UMLOperation removedOperation, UMLOperation addedOperation) {
 		if(!addedOperation.hasParameterizedTestAnnotation() || removedOperation.hasParameterizedTestAnnotation() || removedOperation.isLifecycleMethod() || addedOperation.isLifecycleMethod()) {
 			return false;
 		}
 		List<String> parameterNames = addedOperation.getParameterNameList();
-		if(parameterNames.isEmpty() || addedOperation.getAnnotations().stream().noneMatch(SourceAnnotation::isSourceAnnotation)) {
+		if(parameterNames.isEmpty() || addedOperation.getAnnotations().stream().noneMatch(a -> SourceAnnotation.isSourceAnnotation(a) || SourceAnnotation.isCustomSourceAnnotation(a))) {
 			return false;
 		}
 		List<String> removedParameterNames = removedOperation.getParameterNameList();
 		if(parameterNames.stream().anyMatch(removedParameterNames::contains)) {
 			return false;
-		}
-		List<String> variables = addedOperation.getAllVariables();
-		for(String parameterName : parameterNames) {
-			if(variables.stream().noneMatch(v -> v.equals(parameterName) || v.startsWith(parameterName + "."))) {
-				return false;
-			}
 		}
 		return getParameterValues(addedOperation).isEmpty();
 	}
@@ -4796,93 +4953,125 @@ public abstract class UMLAbstractClassDiff {
 		return foundInRemoved && foundInAdded;
 	}
 
-	private boolean isCommentedOut(UMLOperation removedOperation) {
-		List<UMLComment> nextClassComments = nextClass.getComments();
-		for(UMLComment nextClassComment : nextClassComments) {
-			String comment = nextClassComment.getFullText();
-			boolean commentedOut = false;
-			Scanner scanner = new Scanner(comment);
-			int openCurlyBrackets = 0;
-			int closeCurlyBrackets = 0;
-			String methodSignature = null;
-			int bodyStartOffset = -1;
-			while (scanner.hasNextLine()) {
-				String line = scanner.nextLine();
-				line = line.trim();
-				if(line.startsWith("/*")) {
-					line = line.substring(2);
-				}
-				if(line.endsWith("*/")) {
-					line = line.substring(0, line.length()-2);
-				}
-				if(line.startsWith("//")) {
-					line = line.substring(2);
-				}
-				if(line.startsWith("*")) {
-					line = line.substring(1);
-				}
-				line = line.trim();
-				if(METHOD_SIGNATURE_PATTERN.matcher(line).matches()) {
-					//method signature starts
-					methodSignature = line;
-					openCurlyBrackets = 0;
-					closeCurlyBrackets = 0;
-				}
-				for(int i=0; i<line.length(); i++) {
-					if(line.charAt(i) == '{') {
-						if(methodSignature != null && openCurlyBrackets == 0) {
-							int indexOfSignature = comment.indexOf(methodSignature);
-							String commentSubString = comment.substring(indexOfSignature, comment.length());
-							int indexOfOpenCurlyBracket = commentSubString.indexOf(LANG2.OPEN_BLOCK);
-							bodyStartOffset = indexOfSignature + indexOfOpenCurlyBracket;
-						}
-						openCurlyBrackets++;
-					}
-					else if(line.charAt(i) == '}') {
-						closeCurlyBrackets++;
-					}
-				}
-				if(openCurlyBrackets > 0 && openCurlyBrackets == closeCurlyBrackets) {
-					//method ends
-					if(methodSignature != null) {
-						int indexOfSignature = comment.indexOf(methodSignature);
-						String commentSubString = comment.substring(indexOfSignature, comment.length());
-						int indexOfCloseCurlyBracket = -1;
-						int occurrences = 0;
-						for(int i=0; i<commentSubString.length(); i++) {
-							if(commentSubString.charAt(i) == '}') {
-								indexOfCloseCurlyBracket = i;
-								occurrences++;
-								if(occurrences == closeCurlyBrackets) {
-									break;
-								}
-							}
-						}
-						int bodyEndOffset = indexOfSignature + indexOfCloseCurlyBracket;
-						if(bodyStartOffset >= 0 && comment.charAt(bodyStartOffset) == '{' &&
-								bodyEndOffset >= 0 && comment.charAt(bodyEndOffset) == '}') {
-							// +1 to include the closing curly bracket
-							String methodBody = comment.substring(bodyStartOffset, bodyEndOffset + 1);
-							if(PathFileUtils.isJavaFile(nextClassComment.getLocationInfo().getFilePath())) {
-								ASTNode methodBodyBlock = JavaFileProcessor.processJavaBlock(methodBody);
-								if(methodBodyBlock != null) {
-									int methodBodyHashCode = stringify(methodBodyBlock).hashCode();
-									if(methodBodyHashCode == removedOperation.getBodyHashCode()) {
-										commentedOut = true;
-										break;
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-			scanner.close();
-			if(commentedOut) {
+	//a removed operation commented out in the next class, which is not paired with an added operation with another name,
+	//but it is still paired with an added operation with the same name, written next to the old version, i.e., /*private void sendBatch(final Map<String, String> latestOffsets, ...) {...}*/
+	//above private void sendBatch(final String partition, final String offset, ...) (nakadi 25d26f5f EventStream)
+	private static boolean commentedOutOperation(UMLOperation removedOperation, UMLOperation addedOperation, Set<UMLOperation> commentedOutOperations) {
+		return commentedOutOperations.contains(removedOperation) && !removedOperation.getName().equals(addedOperation.getName());
+	}
+
+	private static boolean sameNameOperation(UMLOperation removedOperation, List<UMLOperation> addedOperations) {
+		for(UMLOperation addedOperation : addedOperations) {
+			if(removedOperation.getName().equals(addedOperation.getName())) {
 				return true;
 			}
 		}
 		return false;
+	}
+
+	//the removed operation is commented out in the next class, when the code of a comment declares it with the same name and body,
+	//which is parsed by UMLComment.commentedOperations with the parser of the language
+	private boolean isCommentedOut(UMLOperation removedOperation) {
+		String filePath = removedOperation.getLocationInfo().getFilePath();
+		List<UMLComment> comments = new ArrayList<>(nextClass.getComments());
+		//the comments directly above a declaration are attached to it
+		for(UMLOperation operation : nextClass.getOperations()) {
+			comments.addAll(operation.getComments());
+		}
+		for(String code : commentedCode(comments)) {
+			if(!code.contains(removedOperation.getName())) {
+				continue;
+			}
+			for(UMLOperation operation : UMLComment.commentedOperations(filePath, code)) {
+				if(operation.getName().equals(removedOperation.getName()) && operation.getBody() != null && removedOperation.getBody() != null &&
+						operation.getBody().getCompositeStatement().stringRepresentation().equals(removedOperation.getBody().getCompositeStatement().stringRepresentation())) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	//the text of each block comment and of each run of consecutive line comments without the comment markers and their common indentation,
+	//i.e., #def build(self, *args, **kwargs): ... #    raise NotImplementedError (texar fde48c93 texar/models/model_base.py);
+	//a run is also continued across the empty lines between its comments, like the empty lines of a commented docstring, as long as no member of the class is declared between them
+	private List<String> commentedCode(List<UMLComment> comments) {
+		List<UMLComment> sorted = new ArrayList<>(comments);
+		sorted.sort(Comparator.comparingInt(c -> c.getLocationInfo().getStartOffset()));
+		Set<String> code = new LinkedHashSet<>();
+		List<String> run = new ArrayList<>();
+		List<String> runAcrossEmptyLines = new ArrayList<>();
+		int previousEndLine = -1;
+		for(UMLComment comment : sorted) {
+			if(!comment.getLocationInfo().getCodeElementType().equals(CodeElementType.LINE_COMMENT)) {
+				code.add(comment.getText());
+				continue;
+			}
+			int startLine = comment.getLocationInfo().getStartLine();
+			if(!run.isEmpty() && startLine != previousEndLine + 1) {
+				code.add(joinCommentLines(run));
+				run.clear();
+				if(memberDeclaredBetween(previousEndLine, startLine)) {
+					code.add(joinCommentLines(runAcrossEmptyLines));
+					runAcrossEmptyLines.clear();
+				}
+				else {
+					for(int line = previousEndLine + 1; line < startLine; line++) {
+						runAcrossEmptyLines.add("");
+					}
+				}
+			}
+			run.add(comment.getFullText());
+			runAcrossEmptyLines.add(comment.getFullText());
+			previousEndLine = comment.getLocationInfo().getEndLine();
+		}
+		if(!run.isEmpty()) {
+			code.add(joinCommentLines(run));
+			code.add(joinCommentLines(runAcrossEmptyLines));
+		}
+		return new ArrayList<>(code);
+	}
+
+	private boolean memberDeclaredBetween(int endLine, int startLine) {
+		for(UMLOperation operation : nextClass.getOperations()) {
+			int line = operation.getLocationInfo().getStartLine();
+			if(line > endLine && line < startLine) {
+				return true;
+			}
+		}
+		for(UMLAttribute attribute : nextClass.getAttributes()) {
+			int line = attribute.getLocationInfo().getStartLine();
+			if(line > endLine && line < startLine) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//one line comment marker is removed from each line, i.e., # or //
+	private static String joinCommentLines(List<String> lines) {
+		List<String> uncommented = new ArrayList<>();
+		for(String line : lines) {
+			String text = line.strip();
+			if(text.startsWith("//")) {
+				text = line.substring(line.indexOf("//") + 2);
+			}
+			else if(text.startsWith("#")) {
+				text = line.substring(line.indexOf('#') + 1);
+			}
+			uncommented.add(text.stripTrailing());
+		}
+		int indentation = Integer.MAX_VALUE;
+		for(String text : uncommented) {
+			if(!text.isBlank()) {
+				indentation = Math.min(indentation, text.length() - text.stripLeading().length());
+			}
+		}
+		StringBuilder sb = new StringBuilder();
+		for(String text : uncommented) {
+			sb.append(text.isBlank() ? "" : text.substring(indentation)).append("\n");
+		}
+		return sb.toString();
 	}
 
 	private Set<MethodInvocationReplacement> getCallReferences(UMLOperation removedOperation, UMLOperation addedOperation) {
@@ -5098,7 +5287,8 @@ public abstract class UMLAbstractClassDiff {
 					//the only operation with this name before and after, whose parameters changed and whose body grew around most of its identical statements
 					(uniqueOperationName(removedOperation, addedOperation) && mappedElementsMoreThanNonMappedT1(mappings, operationBodyMapper) &&
 							relativePositionCheck(differenceInPosition, absoluteDifferenceInPosition) &&
-							compatibleSignatures(removedOperation, addedOperation, absoluteDifferenceInPosition)))) {
+							compatibleSignatures(removedOperation, addedOperation, absoluteDifferenceInPosition)) ||
+					uniqueModuleFunctionName(removedOperation, addedOperation))) {
 				mapperSet.add(operationBodyMapper);
 			}
 			//the only operation with this name before and after, with the same declared return type, whose parameters changed and which delegated to another removed operation,
@@ -5224,8 +5414,10 @@ public abstract class UMLAbstractClassDiff {
 					mapperSet.add(operationBodyMapper);
 				}
 			}
-			// in Python only one constructor is allowed
-			else if((LANG1.equals(Constants.PYTHON) || LANG2.equals(Constants.PYTHON)) && removedOperation.isConstructor() && addedOperation.isConstructor()) {
+			//in Python, TypeScript and JavaScript only one constructor is allowed, i.e., constructor(ipcRenderer, getInitialAutoConnectPreferences) { super(); }
+			//-> constructor(ipcRenderer) {} of CompassRendererConnectionStorage, which no longer extends a class (compass 00209272)
+			else if((LANG1.equals(Constants.PYTHON) || LANG2.equals(Constants.PYTHON) || (LANG1.equals(Constants.TYPESCRIPT) && LANG2.equals(Constants.TYPESCRIPT))) &&
+					removedOperation.isConstructor() && addedOperation.isConstructor()) {
 				mapperSet.add(operationBodyMapper);
 			}
 			else {
@@ -5367,6 +5559,15 @@ public abstract class UMLAbstractClassDiff {
 				mapperSet.add(operationBodyMapper);
 			}
 		}
+	}
+
+	//a function of a TypeScript or JavaScript module is identified by its name, as the name is unique in the module,
+	//i.e., ConnectStringInput({ connectionString, setConnectionStringError, setConnectionStringUrl }) -> ConnectStringInput({ connectionString, enableEditingConnectionString, ... })
+	//with its useReducer state replaced by useState, leaving fewer mapped than non-mapped statements (compass 199d4255)
+	private boolean uniqueModuleFunctionName(UMLOperation removedOperation, UMLOperation addedOperation) {
+		return originalClass instanceof UMLClass class1 && class1.isModule() && nextClass instanceof UMLClass class2 && class2.isModule() &&
+				PathFileUtils.isTypeScriptFile(class1.getSourceFile()) && PathFileUtils.isTypeScriptFile(class2.getSourceFile()) &&
+				uniqueOperationName(removedOperation, addedOperation);
 	}
 
 	private boolean uniqueOperationName(UMLOperation removedOperation, UMLOperation addedOperation) {
@@ -5678,7 +5879,7 @@ public abstract class UMLAbstractClassDiff {
 		for(AbstractCodeMapping mapping : operationBodyMapper.getMappings()) {
 			if((mapping.getFragment1().getLocationInfo().getCodeElementType().equals(CodeElementType.WHEN_ENTRY) ||
 					mapping.getFragment1().getLocationInfo().getCodeElementType().equals(CodeElementType.WHEN_STATEMENT)) &&
-					!mapping.getFragment1().getString().replaceAll("\s", "").equals(mapping.getFragment2().getString().replaceAll("\s", ""))) {
+					!mapping.getFragment1().getString().replace("\s", "").equals(mapping.getFragment2().getString().replace("\s", ""))) {
 				inExactWhenEntries++;
 			}
 			if(mapping.isIdenticalWithInlinedVariable() || mapping.isIdenticalWithExtractedVariable()) {

@@ -89,7 +89,9 @@ public class ReplacementAlgorithm {
 			List<AbstractExpression> conditions1 = ((CompositeStatementObject)statement1).getExpressions();
 			List<AbstractExpression> conditions2 = ((CompositeStatementObject)statement2).getExpressions().stream()
 					.filter(e -> e.getLocationInfo().getCodeElementType().equals(CodeElementType.WHEN_ENTRY_CONDITION)).toList();
-			if(conditions1.size() == 1 && conditions2.size() == 1 && conditions1.get(0).getString().equals(conditions2.get(0).getString())) {
+			//the Java bitwise operators are Kotlin infix functions, i.e., if((b & 0x40) == 0x40) -> b and 0x40 == 0x40 -> {...}
+			if(conditions1.size() == 1 && conditions2.size() == 1 &&
+					javaBitwiseOperatorsToKotlin(conditions1.get(0).getString(), conditions2.get(0).getString(), conditions1.get(0)).equals(conditions2.get(0).getString())) {
 				return Pair.of(conditions1.get(0), conditions2.get(0));
 			}
 		}
@@ -1001,7 +1003,9 @@ public class ReplacementAlgorithm {
 					oneIsVariableDeclarationTheOtherIsReturnStatement(s1, s2, variableDeclarations1, variableDeclarations2, replacementInfo, LANG1, LANG2) || oneIsVariableDeclarationTheOtherIsReturnStatement(statement1.getString(), statement2.getString(), variableDeclarations1, variableDeclarations2, replacementInfo, LANG1, LANG2) ||
 					oneIsVariableDeclarationTheOtherIsReturnStatement(replacementInfo.getArgumentizedString1(), replacementInfo.getArgumentizedString2(), variableDeclarations1, variableDeclarations2, replacementInfo, LANG1, LANG2) ||
 					(invocationCoveringTheEntireStatement1 == null && invocationCoveringTheEntireStatement2 == null && creationCoveringTheEntireStatement1 == null && creationCoveringTheEntireStatement2 == null && wrapInMethodCall(s1, s2, methodInvocationMap1, replacementInfo)) ||
-					(containsValidOperatorReplacements(replacementInfo, LANG1, LANG2) && (equalAfterInfixExpressionExpansion(s1, s2, replacementInfo, statement1.getInfixExpressions()) || commonConditional(s1, s2, parameterToArgumentMap, replacementInfo, statement1, statement2, operationBodyMapper, isomorphic))) ||
+					(containsValidOperatorReplacements(replacementInfo, LANG1, LANG2) && (equalAfterInfixExpressionExpansion(s1, s2, replacementInfo, statement1.getInfixExpressions()) ||
+					//the if and the when entry with the same condition are matched as a whole later, not by their sub-conditions, i.e., if(b == 0x10 || b == 0) -> b == 0x10 || b == 0 -> {...}
+					(sameConditionInIfAndWhenEntry(statement1, statement2) == null && commonConditional(s1, s2, parameterToArgumentMap, replacementInfo, statement1, statement2, operationBodyMapper, isomorphic)))) ||
 					differOnlyInCastExpressionOrPrefixOperatorOrInfixOperand(s1, s2, methodInvocationMap1, methodInvocationMap2, statement1, statement2, variableDeclarations1, variableDeclarations2, replacementInfo, operationBodyMapper) ||
 					equalAfterArgumentMerge(s1, s2, replacementInfo, LANG1, LANG2) ||
 					equalAfterNewArgumentAdditions(s1, s2, replacementInfo, operationBodyMapper) ||
@@ -1842,8 +1846,8 @@ public class ReplacementAlgorithm {
 									typeContainsVariableName = true;
 								}
 								if(!typeContainsVariableName && statement1.getString().contains(s1 + LANG1.ASSIGNMENT) && statement2.getString().contains(s2 + LANG2.ASSIGNMENT)) {
-									String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(variableType.toString());
-									String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(s2);
+									String[] tokens1 = LeafType.splitCamelCase(variableType.toString());
+									String[] tokens2 = LeafType.splitCamelCase(s2);
 									int commonTokens = 0;
 									for(String token1 : tokens1) {
 										for(String token2 : tokens2) {
@@ -2011,6 +2015,16 @@ public class ReplacementAlgorithm {
 						replacementInfo.addReplacement(replacement);
 						replacementInfo.setArgumentizedString1(ReplacementUtil.performReplacement(replacementInfo.getArgumentizedString1(), replacementInfo.getArgumentizedString2(), replacement.getBefore(), replacement.getAfter(), LANG1, LANG2));
 					}
+				}
+			}
+			//the whole initializers of two attributes are string literals, i.e., "DURATION_MILLIS" -> "EVENT_BYTES" in private const val EVENT_BYTES = "EVENT_BYTES"
+			//of leakcanary 34d50237, where the literal is replaced although no special character follows or precedes it
+			if(container1 instanceof UMLAttribute && container2 instanceof UMLAttribute && stringLiterals1.size() == 1 && stringLiterals2.size() == 1) {
+				String literal1 = stringLiterals1.iterator().next();
+				String literal2 = stringLiterals2.iterator().next();
+				if(replacementInfo.getArgumentizedString1().equals(literal1) && replacementInfo.getArgumentizedString2().equals(literal2)) {
+					replacementInfo.addReplacement(new Replacement(literal1, literal2, ReplacementType.STRING_LITERAL));
+					replacementInfo.setArgumentizedString1(literal2);
 				}
 			}
 			findReplacements(stringLiterals1, stringLiterals2, replacementInfo, ReplacementType.STRING_LITERAL, container1, container2, classDiff);
@@ -2183,6 +2197,66 @@ public class ReplacementAlgorithm {
 			}
 		}
 
+		//whether the call with the ternary as its only argument, i.e., f(c ? a : b), has become one branch of the other ternary, i.e., c ? f(a) : b2,
+		//with the same condition and the other branch kept or replaced, where reversed means that the call is in the second statement
+		private boolean callMovedIntoTernaryBranch(AbstractCall wrappingCall, TernaryOperatorExpression wrappedTernary, TernaryOperatorExpression coveringTernary, boolean reversed) {
+			if(wrappingCall == null || wrappingCall.arguments().size() != 1) {
+				return false;
+			}
+			String argument = wrappingCall.arguments().get(0);
+			String wrapped = wrappedTernary.getString();
+			if(!argument.equals(wrapped) && !argument.equals("(" + wrapped + ")")) {
+				return false;
+			}
+			if(!wrappedTernary.getCondition().getString().equals(coveringTernary.getCondition().getString())) {
+				return false;
+			}
+			return (branchIsWrappingCall(coveringTernary.getThenExpression(), wrappingCall, wrappedTernary.getThenExpression()) &&
+					keptOrReplaced(wrappedTernary.getElseExpression(), coveringTernary.getElseExpression(), reversed)) ||
+					(branchIsWrappingCall(coveringTernary.getElseExpression(), wrappingCall, wrappedTernary.getElseExpression()) &&
+					keptOrReplaced(wrappedTernary.getThenExpression(), coveringTernary.getThenExpression(), reversed));
+		}
+
+		//whether the branch is the wrapping call with the corresponding branch of the wrapped ternary as its argument, i.e., f(a)
+		private boolean branchIsWrappingCall(AbstractCodeFragment branch, AbstractCall wrappingCall, AbstractCodeFragment wrappedBranch) {
+			for(AbstractCall call : branch.getMethodInvocations()) {
+				if(call.actualString().equals(branch.getString()) && call.identicalName(wrappingCall) && call.identicalExpression(wrappingCall) &&
+						call.arguments().size() == 1 && call.arguments().get(0).equals(wrappedBranch.getString())) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		//whether the other branch is the same, or replaced by an earlier replacement, or a literal replaced by another literal, i.e., "unknown" -> null
+		private boolean keptOrReplaced(AbstractCodeFragment wrappedBranch, AbstractCodeFragment coveringBranch, boolean reversed) {
+			String before = reversed ? coveringBranch.getString() : wrappedBranch.getString();
+			String after = reversed ? wrappedBranch.getString() : coveringBranch.getString();
+			if(before.equals(after) || (isLiteral(wrappedBranch) && isLiteral(coveringBranch))) {
+				return true;
+			}
+			for(Replacement r : replacementInfo.getReplacements()) {
+				if(r.getBefore().equals(before) && r.getAfter().equals(after)) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		//whether the expression is a single literal, i.e., "unknown", 0, null or true
+		private static boolean isLiteral(AbstractCodeFragment expression) {
+			if(expression instanceof AbstractExpression e) {
+				List<LeafExpression> literals = new ArrayList<>();
+				literals.addAll(e.getStringLiterals());
+				literals.addAll(e.getCharLiterals());
+				literals.addAll(e.getNumberLiterals());
+				literals.addAll(e.getNullLiterals());
+				literals.addAll(e.getBooleanLiterals());
+				return literals.size() == 1 && literals.get(0).getString().equals(e.getString());
+			}
+			return false;
+		}
+
 		private Set<Replacement> findTernaryAndComprehensionReplacements() throws RefactoringMinerTimedOutException {
 			if(statement1.getTernaryOperatorExpressions().isEmpty() && !statement2.getTernaryOperatorExpressions().isEmpty()) {
 				if(!statement1.getNullLiterals().isEmpty()) {
@@ -2303,6 +2377,19 @@ public class ReplacementAlgorithm {
 				else if (exactMatches == 2 && !ternary1.getCondition().getString().equals(ternary2.getCondition().getString())) {
 					Replacement r = new Replacement(ternary1.getCondition().getString(), ternary2.getCondition().getString(), ReplacementType.VARIABLE_REPLACED_WITH_CONDITIONAL_EXPRESSION);
 					replacementInfo.addReplacement(r);
+					return replacementInfo.getReplacements();
+				}
+			}
+			//a call around a ternary moved into one of its branches, i.e., f(c ? a : b) -> c ? f(a) : b2, or the opposite
+			if(statement1.getTernaryOperatorExpressions().size() == 1 && statement2.getTernaryOperatorExpressions().size() == 1 &&
+					statement1.getAnonymousClassDeclarations().isEmpty() && statement2.getAnonymousClassDeclarations().isEmpty()) {
+				TernaryOperatorExpression ternary1 = statement1.getTernaryOperatorExpressions().get(0);
+				TernaryOperatorExpression ternary2 = statement2.getTernaryOperatorExpressions().get(0);
+				if((statement2.ternaryOperatorCoveringEntireFragment() != null && callMovedIntoTernaryBranch(invocationCoveringTheEntireStatement1, ternary1, ternary2, false)) ||
+						(statement1.ternaryOperatorCoveringEntireFragment() != null && callMovedIntoTernaryBranch(invocationCoveringTheEntireStatement2, ternary2, ternary1, true))) {
+					String before = statement2.ternaryOperatorCoveringEntireFragment() != null ? invocationCoveringTheEntireStatement1.actualString() : ternary1.getString();
+					String after = statement2.ternaryOperatorCoveringEntireFragment() != null ? ternary2.getString() : invocationCoveringTheEntireStatement2.actualString();
+					replacementInfo.addReplacement(new Replacement(before, after, ReplacementType.METHOD_INVOCATION_REPLACED_WITH_CONDITIONAL_EXPRESSION));
 					return replacementInfo.getReplacements();
 				}
 			}
@@ -2575,10 +2662,11 @@ public class ReplacementAlgorithm {
 				}
 			}
 			
-			if(variableDeclarations1.size() > 1 && variableDeclarations2.size() > 1 && variableDeclarations1.size() != variableDeclarations2.size()) {
-				Set<String> declarations1 = variableDeclarations1.stream().map(d -> d.toString()).collect(Collectors.toSet());
-				Set<String> declarations2 = variableDeclarations2.stream().map(d -> d.toString()).collect(Collectors.toSet());
-				if(declarations1.containsAll(declarations2) || declarations2.containsAll(declarations1)) {
+			if(variableDeclarations1.size() > 1 && variableDeclarations2.size() > 1) {
+				List<String> declarations1 = variableDeclarations1.stream().map(d -> d.toString()).toList();
+				List<String> declarations2 = variableDeclarations2.stream().map(d -> d.toString()).toList();
+				boolean subset = declarations1.size() != declarations2.size() && (declarations1.containsAll(declarations2) || declarations2.containsAll(declarations1));
+				if(subset || sameDeclarationOnlyList(declarations1, declarations2)) {
 					Set<Replacement> replacements = processAnonymousAndLambdas(statement1, statement2, parameterToArgumentMap, replacementInfo,
 							assignmentInvocationCoveringTheEntireStatement1 != null ? assignmentInvocationCoveringTheEntireStatement1 : assignmentCreationCoveringTheEntireStatement1,
 							assignmentInvocationCoveringTheEntireStatement2 != null ? assignmentInvocationCoveringTheEntireStatement2 : assignmentCreationCoveringTheEntireStatement2,
@@ -2587,6 +2675,24 @@ public class ReplacementAlgorithm {
 				}
 			}
 			return CONTINUE_MATCHING;
+		}
+
+		//statements only declaring variables without initializers, i.e., the hoisted var a, b; of generated JavaScript, are the same list
+		//when they share declarations, as the other declarations are renamed, removed or added temporaries, including chained renames
+		//like var a, b, b2; -> var a, x, b; where no variable replacement is found for the names on both sides and the reused name b
+		//can move in the list, which follows the order of first use (babel dc2cf48c parenthesized-member-call/output.js)
+		private boolean sameDeclarationOnlyList(List<String> declarations1, List<String> declarations2) {
+			//only declaration statements, as loop headers declare several variables without initializers too, i.e., for a, b in items:
+			if(!statement1.getLocationInfo().getCodeElementType().equals(CodeElementType.VARIABLE_DECLARATION_STATEMENT) ||
+					!statement2.getLocationInfo().getCodeElementType().equals(CodeElementType.VARIABLE_DECLARATION_STATEMENT)) {
+				return false;
+			}
+			//no initializer for the statement either, as destructuring declarations have one only for the whole pattern, i.e., const [a, setA] = useState(0);
+			if(!variableDeclarations1.stream().allMatch(d -> d.getInitializer() == null) || !variableDeclarations2.stream().allMatch(d -> d.getInitializer() == null) ||
+					statement1.getString().contains(LANG1.ASSIGNMENT) || statement2.getString().contains(LANG2.ASSIGNMENT)) {
+				return false;
+			}
+			return declarations1.stream().anyMatch(declarations2::contains);
 		}
 
 		private void findNestedReplacements() throws RefactoringMinerTimedOutException {
@@ -3893,6 +3999,15 @@ public class ReplacementAlgorithm {
 					replacementInfo.addReplacement(replacement);
 					return replacementInfo.getReplacements();
 				}
+				else if(LANG1.equals(Constants.CPP) && LANG2.equals(Constants.CPP) &&
+						StringBasedHeuristics.differOnlyInLastInitializerListElements(replacementInfo.getArgumentizedString1(), replacementInfo.getArgumentizedString2())) {
+					//the fields removed from (or added to) an aggregate initialized by a braced list, i.e., results.push_back({std::move(config), Failure{...}, absl::ZeroDuration(), 0});
+					//-> compilation_failures.push_back({std::move(maybe_candidate.config), Tuner::Failure{...}}); whose elements are positional
+					Replacement replacement = new MethodInvocationReplacement(invocationCoveringTheEntireStatement1.actualString(),
+							invocationCoveringTheEntireStatement2.actualString(), invocationCoveringTheEntireStatement1, invocationCoveringTheEntireStatement2, ReplacementType.METHOD_INVOCATION_ARGUMENT);
+					replacementInfo.addReplacement(replacement);
+					return replacementInfo.getReplacements();
+				}
 				else if(invocationCoveringTheEntireStatement1.inlinedStatementBecomesAdditionalArgument(invocationCoveringTheEntireStatement2, replacementInfo.getReplacements(), statement1, replacementInfo.getStatements1())) {
 					Replacement replacement = new MethodInvocationReplacement(invocationCoveringTheEntireStatement1.actualString(),
 							invocationCoveringTheEntireStatement2.actualString(), invocationCoveringTheEntireStatement1, invocationCoveringTheEntireStatement2, ReplacementType.METHOD_INVOCATION_ARGUMENT);
@@ -3932,6 +4047,11 @@ public class ReplacementAlgorithm {
 							Replacement replacement = new MethodInvocationReplacement(operationInvocation1.actualString(),
 									invocationCoveringTheEntireStatement2.actualString(), operationInvocation1, invocationCoveringTheEntireStatement2, ReplacementType.METHOD_INVOCATION_ARGUMENT);
 							replacementInfo.addReplacement(replacement);
+							//a call nested in the initializer of a renamed variable is not the initializer of the other declaration, as the call around it is dropped,
+							//i.e., storyEstimatesSchema = object({ ..., state: literal("open", "closed"), ... }) -> boardFieldSchema = literal("story_points", "priority", "risk")
+							if(variableDeclarationsWithEverythingReplaced(variableDeclarations1, variableDeclarations2, replacementInfo, LANG1, LANG2, container1, container2)) {
+								return null;
+							}
 							return replacementInfo.getReplacements();
 						}
 						else if(operationInvocation1.inlinedStatementBecomesAdditionalArgument(invocationCoveringTheEntireStatement2, replacementInfo.getReplacements(), statement1, replacementInfo.getStatements1())) {
@@ -3977,7 +4097,7 @@ public class ReplacementAlgorithm {
 				if(addedInnerClass != null) {
 					for(UMLOperation operation : addedInnerClass.getOperations()) {
 						if(invocationCoveringTheEntireStatement2.matchesOperation(operation, container2, classDiff, modelDiff)) {
-							String[] tokens = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(invocationCoveringTheEntireStatement2.getName());
+							String[] tokens = LeafType.splitCamelCase(invocationCoveringTheEntireStatement2.getName());
 							boolean match = false;
 							for(String argument1 : invocationCoveringTheEntireStatement1.arguments()) {
 								String arg = argument1.toLowerCase();
@@ -4014,7 +4134,7 @@ public class ReplacementAlgorithm {
 					}
 				}
 				else {
-					String[] tokens = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(invocationCoveringTheEntireStatement2.getName());
+					String[] tokens = LeafType.splitCamelCase(invocationCoveringTheEntireStatement2.getName());
 					boolean match = false;
 					for(String argument1 : invocationCoveringTheEntireStatement1.arguments()) {
 						String arg = argument1.toLowerCase();
@@ -5118,7 +5238,8 @@ public class ReplacementAlgorithm {
 					s1.contains(LANG1.OPEN_ARRAY_INITIALIZER) && s1.contains(LANG1.CLOSE_ARRAY_INITIALIZER)) {
 				String args1 = s1.substring(s1.indexOf(LANG1.OPEN_ARRAY_INITIALIZER)+1, s1.lastIndexOf(LANG1.CLOSE_ARRAY_INITIALIZER));
 				String args2 = s2.substring(s2.indexOf("(")+1, s2.lastIndexOf(")"));
-				if(args1.equals(args2)) {
+				//empty elements match empty arguments of any call, i.e., const defaultContext = {}; and finishWaitingForOwnResult();
+				if(args1.equals(args2) && !args1.isEmpty()) {
 					r = new Replacement(args1, args2, ReplacementType.ARRAY_INITIALIZER_REPLACED_WITH_METHOD_INVOCATION_ARGUMENTS);
 					replacementInfo.addReplacement(r);
 					return replacementInfo.getReplacements();
@@ -5129,7 +5250,8 @@ public class ReplacementAlgorithm {
 				String arrayInitializer = creationCoveringTheEntireStatement1.getAnonymousClassDeclaration();
 				String args1 = arrayInitializer.substring(arrayInitializer.indexOf(LANG1.OPEN_ARRAY_INITIALIZER)+1, arrayInitializer.lastIndexOf(LANG1.CLOSE_ARRAY_INITIALIZER));
 				String args2 = s2.substring(s2.indexOf("(")+1, s2.lastIndexOf(")"));
-				if(args1.equals(args2)) {
+				//empty elements match empty arguments of any call, i.e., const defaultContext = {}; and finishWaitingForOwnResult();
+				if(args1.equals(args2) && !args1.isEmpty()) {
 					r = new Replacement(args1, args2, ReplacementType.ARRAY_INITIALIZER_REPLACED_WITH_METHOD_INVOCATION_ARGUMENTS);
 					replacementInfo.addReplacement(r);
 					return replacementInfo.getReplacements();
@@ -5140,7 +5262,8 @@ public class ReplacementAlgorithm {
 					s2.contains(LANG1.OPEN_ARRAY_INITIALIZER) && s2.contains(LANG1.CLOSE_ARRAY_INITIALIZER)) {
 				String args1 = s1.substring(s1.indexOf("(")+1, s1.lastIndexOf(")"));
 				String args2 = s2.substring(s2.indexOf(LANG2.OPEN_ARRAY_INITIALIZER)+1, s2.lastIndexOf(LANG2.CLOSE_ARRAY_INITIALIZER));
-				if(args1.equals(args2)) {
+				//empty elements match empty arguments of any call, i.e., const defaultContext = {}; and finishWaitingForOwnResult();
+				if(args1.equals(args2) && !args1.isEmpty()) {
 					r = new Replacement(args1, args2, ReplacementType.ARRAY_INITIALIZER_REPLACED_WITH_METHOD_INVOCATION_ARGUMENTS);
 					replacementInfo.addReplacement(r);
 					return replacementInfo.getReplacements();
@@ -5151,7 +5274,8 @@ public class ReplacementAlgorithm {
 				String args1 = s1.substring(s1.indexOf("(")+1, s1.lastIndexOf(")"));
 				String arrayInitializer = creationCoveringTheEntireStatement2.getAnonymousClassDeclaration();
 				String args2 = arrayInitializer.substring(arrayInitializer.indexOf(LANG2.OPEN_ARRAY_INITIALIZER)+1, arrayInitializer.lastIndexOf(LANG2.CLOSE_ARRAY_INITIALIZER));
-				if(args1.equals(args2)) {
+				//empty elements match empty arguments of any call, i.e., const defaultContext = {}; and finishWaitingForOwnResult();
+				if(args1.equals(args2) && !args1.isEmpty()) {
 					r = new Replacement(args1, args2, ReplacementType.ARRAY_INITIALIZER_REPLACED_WITH_METHOD_INVOCATION_ARGUMENTS);
 					replacementInfo.addReplacement(r);
 					return replacementInfo.getReplacements();
@@ -7997,8 +8121,13 @@ public class ReplacementAlgorithm {
 				}
 			}
 			boolean identicalPreviousComment = previousComment1 != null && previousComment2 != null && previousComment1.getText().equals(previousComment2.getText());
-			if((mappings >= nonMappedElementsT1 && mappings >= nonMappedElementsT2) || identicalPreviousComment ||
-					(nonMappedElementsT1 == 0 && !methodReference1) || (nonMappedElementsT2 == 0 && !methodReference2) ||
+			//callbacks with different parameters, whose only mappings are returns of entirely different expressions, share nothing but their shape,
+			//i.e., (connectionInfo) => { return (<Sidebar ... />); } and (connection) => { return (connection.status === 'connected' || ...); } (compass 00209272),
+			//unlike function MockPluginWithContext(props: T) { return (...); } whose returned element is wrapped in another element (compass 63036d30)
+			boolean sameParameters = !lambda1.getParameterNameList().isEmpty() && lambda1.getParameterNameList().equals(lambda2.getParameterNameList());
+			boolean onlyReplacedReturns = !sameParameters && onlyReturnsOfReplacedExpressions(mapper);
+			if((!onlyReplacedReturns && ((mappings >= nonMappedElementsT1 && mappings >= nonMappedElementsT2) ||
+					(nonMappedElementsT1 == 0 && !methodReference1) || (nonMappedElementsT2 == 0 && !methodReference2))) || identicalPreviousComment ||
 					(classDiff != null && (classDiff.isPartOfMethodExtracted(lambda1, lambda2) || classDiff.isPartOfMethodInlined(lambda1, lambda2) || isPartOfLambdaMovedToParentMapper(mapper)))) {
 				operationBodyMapper.addAllMappings(mapper.getMappings());
 				operationBodyMapper.getNonMappedInnerNodesT1().addAll(mapper.getNonMappedInnerNodesT1());
@@ -8025,6 +8154,22 @@ public class ReplacementAlgorithm {
 				operationBodyMapper.getRefactoringsAfterPostProcessing().addAll(mapper.getOperationSignatureDiff().get().getRefactorings());
 			}
 		}
+	}
+
+	//the mappings of the statements, apart from the blocks, are returns whose entire expression is replaced, i.e., return hookResult; -> return !!wrapperState.connectionsStore...;
+	private static boolean onlyReturnsOfReplacedExpressions(UMLOperationBodyMapper mapper) {
+		int returns = 0;
+		for(AbstractCodeMapping mapping : mapper.getMappings()) {
+			String fragment1 = mapping.getFragment1().getString();
+			if(fragment1.equals(mapper.LANG1.OPEN_BLOCK)) {
+				continue;
+			}
+			if(!UMLOperationBodyMapper.returnOfReplacedExpression(mapping, mapper.LANG1, mapper.LANG2)) {
+				return false;
+			}
+			returns++;
+		}
+		return returns > 0;
 	}
 
 	//the body of the lambda consists only of call statements, i.e., function(label) { appendLabel(scaleLabelMoments, label); }

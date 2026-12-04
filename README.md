@@ -185,7 +185,7 @@ Our tool can match Javadoc and inline comments with formatting changes. You can 
 </details>
 
 <details>
-<summary>API changes (53)</summary>
+<summary>API changes (58)</summary>
 
 	1. Rename Variable
 	2. Rename Parameter
@@ -238,8 +238,13 @@ Our tool can match Javadoc and inline comments with formatting changes. You can 
 	49. Change Class Access Modifier
 	50. Add Class Modifier (final, static, abstract)
 	51. Remove Class Modifier (final, static, abstract)
-	52. Change Type Declaration Kind (class, interface, enum, annotation, record)
+	52. Change Type Declaration Kind (class, interface, enum, annotation, record, type alias)
 	53. Move Annotation
+	54. Extract Type Alias (an inline parameter, variable, return or attribute type replaced by a new type alias)
+	55. Move Type Alias
+	56. Rename Type Alias
+	57. Move and Rename Type Alias
+	58. Change Type Alias Access Modifier
 </details>
 
 <details>
@@ -256,14 +261,17 @@ Our tool can match Javadoc and inline comments with formatting changes. You can 
 </details>
 
 <details>
-<summary>Test-specific (6)</summary>
+<summary>Test-specific (9)</summary>
 
-	1. Parameterize Test (JUnit 5 @ParameterizedTest with @ValueSource)
+	1. Parameterize Test (JUnit 5 @ParameterizedTest with @ValueSource, @CsvSource, @CsvFileSource, @EnumSource, @MethodSource, @ArgumentsSource, @NullSource, @EmptySource, @NullAndEmptySource, or a custom @...Source)
 	2. Assert Throws
 	3. Assert Timeout
 	4. Replace Conditional with Assumption
 	5. Extract Fixture
-	6. Migrate Parameterized Test (JUnit 4 @RunWith(Parameterized.class) to JUnit 5 @ParameterizedTest)
+	6. Replace Assertion with Assumption
+	7. Replace Ignore with Assumption
+	8. Migrate Parameterized Test (JUnit 4 @RunWith(Parameterized.class) to JUnit 5 @ParameterizedTest)
+	9. Split Fixture
 </details>
 
 # Contributors

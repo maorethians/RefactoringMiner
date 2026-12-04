@@ -14,7 +14,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.List;
-import java.util.Scanner;
 import java.util.Set;
 
 import static org.refactoringminer.astDiff.utils.ExportUtils.getFinalFilePath;
@@ -59,7 +58,7 @@ public class AddCommand extends BaseCommand {
         String jsonFile = mappingsPath + testInfoFile;
 
         for (ASTDiff astDiff : projectASTDiff.getDiffSet()) {
-            String finalPath = getFinalFilePath(astDiff, mappingsPath,  repo, commit);
+            String finalPath = getFinalFilePath(astDiff, projectASTDiff.getDiffSet(), mappingsPath,  repo, commit);
             if (snapshot)
                 finalPath = getSnapShotPath(finalPath);
             Files.createDirectories(Paths.get(getFinalFolderPath(mappingsPath,repo,commit)));

@@ -17,6 +17,7 @@ import org.eclipse.cdt.core.dom.ast.IASTConditionalExpression;
 import org.eclipse.cdt.core.dom.ast.IASTDeclaration;
 import org.eclipse.cdt.core.dom.ast.IASTDeclarator;
 import org.eclipse.cdt.core.dom.ast.IASTExpression;
+import org.eclipse.cdt.core.dom.ast.IASTDeclarationStatement;
 import org.eclipse.cdt.core.dom.ast.IASTFileLocation;
 import org.eclipse.cdt.core.dom.ast.IASTFunctionCallExpression;
 import org.eclipse.cdt.core.dom.ast.IASTLiteralExpression;
@@ -279,7 +280,30 @@ public class CppVisitor extends ASTVisitor {
 		return depth > 0;
 	}
 
+	private static final Pattern LOOP_MACRO_HEADER = Pattern.compile("[A-Za-z_]\\w*\\s*\\(.*\\)", Pattern.DOTALL);
+
+	//a macro used as a loop header without braces, which CDT parses as a declaration without semicolon followed by the problem it reports again at its end,
+	//i.e., for_each_possible_cpu(cpu) followed by total += per_cpu(process_counts, cpu);, so that it is the call followed by the statement it repeats,
+	//like for_each_thread(leader, parent) followed by a block, which CDT parses as a call without semicolon
+	public static boolean loopMacroHeader(IASTStatement statement, IASTStatement next, String fileContent) {
+		if(!(statement instanceof IASTDeclarationStatement) || !(next instanceof IASTProblemStatement)) {
+			return false;
+		}
+		IASTFileLocation location = statement.getFileLocation();
+		IASTFileLocation problem = next.getFileLocation();
+		if(location == null || problem == null) {
+			return false;
+		}
+		int start = location.getNodeOffset();
+		int end = start + location.getNodeLength();
+		return problem.getNodeOffset() >= start && problem.getNodeOffset() + problem.getNodeLength() <= end && end <= fileContent.length() &&
+				LOOP_MACRO_HEADER.matcher(fileContent.substring(start, end)).matches();
+	}
+
 	public static String singleLine(String code) {
+		if(code.indexOf('/') >= 0) {
+			code = withoutComments(code);
+		}
 		if(code.indexOf('\n') < 0) {
 			return code;
 		}
@@ -290,7 +314,7 @@ public class CppVisitor extends ASTVisitor {
 			sb.append(code, last, matcher.start());
 			char previous = matcher.start() > 0 ? code.charAt(matcher.start() - 1) : ' ';
 			String next = code.substring(matcher.end());
-			boolean join = previous == '(' || previous == '[' || next.startsWith(")") || next.startsWith("]") || next.startsWith(",") || next.startsWith(".") || next.startsWith("->");
+			boolean join = previous == '(' || previous == '[' || previous == '{' || next.startsWith(")") || next.startsWith("]") || next.startsWith("}") || next.startsWith(",") || next.startsWith(".") || next.startsWith("->");
 			if(!join && matcher.end() < code.length() && matcher.start() > 0) {
 				sb.append(' ');
 			}
@@ -301,6 +325,63 @@ public class CppVisitor extends ASTVisitor {
 	}
 
 	private static final Pattern LINE_BREAK = Pattern.compile("[ \\t]*(\\\\)?\\r?\\n\\s*");
+
+	//the code without its comments outside string and character literals, like the code of Java statements, i.e., {/*config=*/std::move(config), /*failure=*/ Failure{...}}
+	//as {std::move(config), Failure{...}}; a comment is removed with the spaces after it, and a space is kept between the names it separated, i.e., int/*x*/y as int y
+	static String withoutComments(String code) {
+		if(!code.contains("/*") && !code.contains("//")) {
+			return code;
+		}
+		StringBuilder sb = new StringBuilder(code.length());
+		char quote = 0;
+		int i = 0;
+		while(i < code.length()) {
+			char c = code.charAt(i);
+			if(quote != 0) {
+				sb.append(c);
+				if(c == '\\' && i + 1 < code.length()) {
+					sb.append(code.charAt(i + 1));
+					i += 2;
+					continue;
+				}
+				if(c == quote) {
+					quote = 0;
+				}
+				i++;
+				continue;
+			}
+			if(c == '"' || c == '\'') {
+				quote = c;
+				sb.append(c);
+				i++;
+				continue;
+			}
+			boolean block = c == '/' && i + 1 < code.length() && code.charAt(i + 1) == '*';
+			boolean line = c == '/' && i + 1 < code.length() && code.charAt(i + 1) == '/';
+			if(!block && !line) {
+				sb.append(c);
+				i++;
+				continue;
+			}
+			int end;
+			if(block) {
+				int close = code.indexOf("*/", i + 2);
+				end = close < 0 ? code.length() : close + 2;
+			}
+			else {
+				int lineEnd = code.indexOf('\n', i);
+				end = lineEnd < 0 ? code.length() : lineEnd;
+			}
+			while(end < code.length() && (code.charAt(end) == ' ' || code.charAt(end) == '\t')) {
+				end++;
+			}
+			if(sb.length() > 0 && end < code.length() && Character.isJavaIdentifierPart(sb.charAt(sb.length() - 1)) && Character.isJavaIdentifierPart(code.charAt(end))) {
+				sb.append(' ');
+			}
+			i = end;
+		}
+		return sb.toString();
+	}
 
 	public int visit(IASTStatement statement) {
 		if(statement instanceof IASTProblemStatement problem) {

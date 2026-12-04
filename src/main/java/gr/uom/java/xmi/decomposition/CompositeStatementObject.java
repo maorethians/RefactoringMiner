@@ -139,6 +139,11 @@ public class CompositeStatementObject extends AbstractStatement {
 		//computeActualSignature(fileContent, this.locationInfo.getStartOffset(), this.locationInfo.getEndOffset());
 	}
 
+	//the statement ending at the semicolon after its last clause, which the C++ model takes as part of the macro call of the clause
+	void extendTo(int endOffset, String fileContent) {
+		this.locationInfo = locationInfo.withEndOffset(endOffset, fileContent);
+	}
+
 	public void setOwner(VariableDeclarationContainer container) {
 		this.owner = Optional.of(container);
 	}
@@ -207,6 +212,16 @@ public class CompositeStatementObject extends AbstractStatement {
 			leaves.addAll(statement.getLeaves());
 		}
 		return leaves;
+	}
+
+	//whether getLeaves() is not empty, without copying the leaves, i.e., for the checks in the loops over all mappings
+	public boolean hasLeaves() {
+		for(AbstractStatement statement : statementList) {
+			if(statement instanceof CompositeStatementObject composite ? composite.hasLeaves() : !statement.getLeaves().isEmpty()) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	public List<CompositeStatementObject> getInnerNodes() {
@@ -837,7 +852,8 @@ public class CompositeStatementObject extends AbstractStatement {
 	@Override
 	public int statementCount() {
 		int count = 0;
-		if(!this.getString().equals(LANG.OPEN_BLOCK))
+		//the string of a composite is its code element name, followed by its expressions in parentheses when it has any
+		if(!(expressionList.isEmpty() && getCodeElementName().equals(LANG.OPEN_BLOCK)))
 			count++;
 		for(AbstractStatement statement : statementList) {
 			count += statement.statementCount();

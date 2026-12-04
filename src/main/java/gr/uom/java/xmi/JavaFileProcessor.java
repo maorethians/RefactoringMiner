@@ -156,6 +156,25 @@ public class JavaFileProcessor {
 		}
 	}
 
+	//the methods declared in the code of a comment, parsed in a class, as the model represents them, or null when the code has syntax errors,
+	//i.e., /*public void close() { socket.close(); }*/
+	public static List<UMLOperation> parseOperations(String filePath, String code) {
+		String content = "class __CommentedCode__ {\n" + code + "\n}\n";
+		CompilationUnit compilationUnit = getCompilationUnit(VERSION_21, ASTParser.newParser(AST.getJLSLatest()), content.toCharArray(), filePath);
+		for(IProblem problem : compilationUnit.getProblems()) {
+			if(problem.isError()) {
+				return null;
+			}
+		}
+		UMLModel model = new UMLModel(Set.of());
+		new JavaFileProcessor(model).processCompilationUnit(filePath, compilationUnit, content);
+		List<UMLOperation> operations = new ArrayList<UMLOperation>();
+		for(UMLClass umlClass : model.getClassList()) {
+			operations.addAll(umlClass.getOperations());
+		}
+		return operations;
+	}
+
 	public static ASTNode processJavaBlock(String methodBody) {
 		ASTParser parser = ASTParser.newParser(AST.getJLSLatest());
 		Map<String, String> options = JavaCore.getOptions();
@@ -168,7 +187,14 @@ public class JavaFileProcessor {
 		parser.setStatementsRecovery(true);
 		char[] charArray = methodBody.toCharArray();
 		parser.setSource(charArray);
-		ASTNode node = parser.createAST(null);
+		ASTNode node;
+		try {
+			node = parser.createAST(null);
+		}
+		catch(IllegalArgumentException e) {
+			//the statement recovery of JDT can compute a negative source range for text that is not Java code, e.g., a comment with a JSDoc @example
+			return null;
+		}
 		ASTNode methodBodyBlock = null;
 		if(node instanceof Block) {
 			Block extraBlockAddedByParser = (Block)node;
@@ -1265,12 +1291,24 @@ public class JavaFileProcessor {
 		return umlOperation;
 	}
 
+	private static boolean importsTestFramework(CompilationUnit cu) {
+		List<ImportDeclaration> imports = cu.imports();
+		for(ImportDeclaration importDeclaration : imports) {
+			String name = importDeclaration.getName().getFullyQualifiedName();
+			if(name.startsWith("org.junit") || name.startsWith("org.testng") || name.startsWith("junit.framework")) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private UMLOperation processMethodDeclaration(CompilationUnit cu, MethodDeclaration methodDeclaration, String className, boolean isInterfaceMethod, String sourceFolder, String sourceFile, List<UMLComment> comments, String javaFileContent) {
 		UMLJavadoc javadoc = generateJavadoc(cu, methodDeclaration, sourceFolder, sourceFile, javaFileContent);
 		String methodName = methodDeclaration.getName().getFullyQualifiedName();
 		LocationInfo locationInfo = generateLocationInfo(cu, sourceFolder, sourceFile, methodDeclaration, CodeElementType.METHOD_DECLARATION);
 		UMLOperation umlOperation = new UMLOperation(methodName, locationInfo, className);
 		umlOperation.setJavadoc(javadoc);
+		umlOperation.setTestFrameworkImported(importsTestFramework(cu));
 		distributeComments(comments, locationInfo, umlOperation.getComments(), cu);
 
 		if(methodDeclaration.isConstructor())

@@ -5,6 +5,7 @@ import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -22,6 +23,7 @@ import gr.uom.java.xmi.UMLOperation;
 import gr.uom.java.xmi.UMLType;
 import gr.uom.java.xmi.VariableDeclarationContainer;
 import gr.uom.java.xmi.LeafType;
+import gr.uom.java.xmi.LocationInfo;
 import gr.uom.java.xmi.LocationInfo.CodeElementType;
 import gr.uom.java.xmi.UMLAbstractClass;
 import gr.uom.java.xmi.Constants;
@@ -284,9 +286,13 @@ public class VariableReplacementAnalysis {
 	}
 
 	private void findAttributeRenamesWithIdenticalPreviousAndNextFieldDeclarations(UMLAbstractClassDiff classDiff) throws RefactoringMinerTimedOutException {
+		//a class without both removed and added attributes has no candidates, checked before the conditions computed from the mappings
+		if(classDiff == null || classDiff.getRemovedAttributes().isEmpty() || classDiff.getAddedAttributes().isEmpty()) {
+			return;
+		}
 		boolean hasNonMappedElements = mapper.nonMappedElementsT1() > 0 && mapper.nonMappedElementsT2() > 0;
 		boolean isGetter = mapper.getContainer1().isGetter() && mapper.getContainer2().isGetter();
-		if(classDiff != null && ((hasNonMappedElements || mapper.getReplacementsInvolvingMethodInvocation().size() > 0 || mapper.mappingsWithoutBlocks() != mapper.exactMatches()) || isGetter)) {
+		if((hasNonMappedElements || mapper.getReplacementsInvolvingMethodInvocation().size() > 0 || mapper.mappingsWithoutBlocks() != mapper.exactMatches()) || isGetter) {
 			List<UMLAttribute> addedAttributes = new ArrayList<>();
 			addedAttributes.addAll(classDiff.getAddedAttributes());
 			List<UMLAttribute> removedAttributes = new ArrayList<>();
@@ -465,7 +471,9 @@ public class VariableReplacementAnalysis {
 						if(body1 != null && body2 != null) {
 							List<VariableDeclaration> declarations1 = op1.getParameterDeclarationList();
 							List<VariableDeclaration> declarations2 = op2.getParameterDeclarationList();
-							if(declarations1.toString().equals(declarations2.toString())) {
+							//the anonymous classes are paired by position, so the operations with the same parameters are also paired by name,
+							//i.e., touchIllegally: (_, _v, _c) => ... is not paired with hasBeenIllegallyTouched: (_, _v, _c) => ... of another object literal
+							if(declarations1.toString().equals(declarations2.toString()) && op1.getName().equals(op2.getName())) {
 								processVariableDeclarationsInIdenticalOperations(declarations1, declarations2);
 							}
 							if(body1.getBodyHashCode() == body2.getBodyHashCode()) {
@@ -523,7 +531,8 @@ public class VariableReplacementAnalysis {
 				VariableDeclaration removedVariable = removedVariableIterator.next();
 				VariableDeclaration addedVariable = addedVariableIterator.next();
 				Pair<VariableDeclaration, VariableDeclaration> pair = Pair.of(removedVariable, addedVariable);
-				if(!matchedVariables.contains(pair) && removedVariable.getVariableName().equals(addedVariable.getVariableName())) {
+				//the variables are listed in the same order of names, but not necessarily of scopes, i.e., (_, _v, _c) => ... of reordered callbacks
+				if(!matchedVariables.contains(pair) && removedVariable.getVariableName().equals(addedVariable.getVariableName()) && !declaredInDifferentNestedScopes(removedVariable, addedVariable)) {
 					removedVariablesToBeRemoved.add(removedVariable);
 					addedVariablesToBeRemoved.add(addedVariable);
 					matchedVariables.add(pair);
@@ -972,7 +981,45 @@ public class VariableReplacementAnalysis {
 				return true;
 			}
 		}
+		//the innermost container matched by a nested mapper, whose counterpart does not contain the other scope,
+		//i.e., dataIdFromObject: (obj: any) => {...} in the object literals of different tests, matched by the mappers of the test callbacks of a module
+		Pair<LocationInfo, LocationInfo> innermost = null;
+		for(Pair<LocationInfo, LocationInfo> pair : nestedMatchedContainers()) {
+			if(pair.getLeft().subsumes(scope1.getLocationInfo()) && (innermost == null || innermost.getLeft().subsumes(pair.getLeft()))) {
+				innermost = pair;
+			}
+		}
+		if(innermost != null && !innermost.getRight().subsumes(scope2.getLocationInfo())) {
+			return true;
+		}
 		return false;
+	}
+
+	private List<Pair<LocationInfo, LocationInfo>> nestedMatchedContainers;
+
+	//the containers matched by the lambda mappers of the mapper and of its mappings, and by the operation mappers of its anonymous class diffs, at any depth
+	private List<Pair<LocationInfo, LocationInfo>> nestedMatchedContainers() {
+		if(nestedMatchedContainers == null) {
+			nestedMatchedContainers = new ArrayList<>();
+			collectNestedMatchedContainers(mapper, Collections.newSetFromMap(new IdentityHashMap<>()));
+		}
+		return nestedMatchedContainers;
+	}
+
+	private void collectNestedMatchedContainers(UMLOperationBodyMapper parent, Set<UMLOperationBodyMapper> visited) {
+		List<UMLOperationBodyMapper> nestedMappers = new ArrayList<>(parent.getLambdaMappers());
+		for(AbstractCodeMapping mapping : parent.getMappings()) {
+			nestedMappers.addAll(mapping.getLambdaMappers());
+		}
+		for(UMLAnonymousClassDiff anonymousClassDiff : parent.getAnonymousClassDiffs()) {
+			nestedMappers.addAll(anonymousClassDiff.getOperationBodyMapperList());
+		}
+		for(UMLOperationBodyMapper nestedMapper : nestedMappers) {
+			if(visited.add(nestedMapper)) {
+				nestedMatchedContainers.add(Pair.of(nestedMapper.getContainer1().getLocationInfo(), nestedMapper.getContainer2().getLocationInfo()));
+				collectNestedMatchedContainers(nestedMapper, visited);
+			}
+		}
 	}
 
 	private boolean mappedStatementWithinVariableScopes(VariableDeclaration removedVariable, VariableDeclaration addedVariable) {
@@ -2281,6 +2328,7 @@ public class VariableReplacementAnalysis {
 		}
 		Map<Replacement, Set<AbstractCodeMapping>> replacementOccurrenceMap = getReplacementOccurrenceMap(ReplacementType.VARIABLE_NAME);
 		Set<Replacement> allConsistentRenames = allConsistentRenames(replacementOccurrenceMap);
+		findAttributeMergesAcrossStatements(replacementOccurrenceMap, allConsistentRenames);
 		Map<Replacement, Set<AbstractCodeMapping>> finalConsistentRenames = new LinkedHashMap<Replacement, Set<AbstractCodeMapping>>();
 		for(Replacement replacement : allConsistentRenames) {
 			Set<SimpleEntry<VariableDeclaration, VariableDeclarationContainer>> v1s = getVariableDeclaration1(replacement);
@@ -2321,6 +2369,7 @@ public class VariableReplacementAnalysis {
 					actualReferences.addAll(additionalReferences);
 					RenameVariableRefactoring ref = new RenameVariableRefactoring(variableDeclaration1, variableDeclaration2, operation1, operation2, actualReferences, insideExtractedOrInlinedMethod);
 					if(!existsConflictingExtractVariableRefactoring(ref) && !existsConflictingMergeVariableRefactoring(ref) && !existsConflictingSplitVariableRefactoring(ref) && !existsConflictingParameter(ref) &&
+							!replacedWithPreexistingParameterOfNestedFunction(variableDeclaration1, operation1, variableDeclaration2, operation2) &&
 							variableDeclaration1.isVarargsParameter() == variableDeclaration2.isVarargsParameter() && matchedEnhancedForLoopFormalParameter(variableDeclaration1, variableDeclaration2)) {
 						variableRenames.add(ref);
 						removedVariables.remove(variableDeclaration1);
@@ -2367,6 +2416,84 @@ public class VariableReplacementAnalysis {
 				}
 			}
 		}
+	}
+
+	//attributes replaced by the same attribute in different statements, which are inconsistent renames, i.e., params.use_mmap = value; params.use_direct_io = value; params.use_mlock = true;
+	//-> params.load_mode = ...; in common_params_parser_init of llama.cpp e6dd0e29, where the three bools of common_params are merged into load_mode
+	private void findAttributeMergesAcrossStatements(Map<Replacement, Set<AbstractCodeMapping>> replacementOccurrenceMap, Set<Replacement> allConsistentRenames) {
+		if(insideExtractedOrInlinedMethod) {
+			return;
+		}
+		Map<String, Set<String>> beforesByAfter = new LinkedHashMap<>();
+		Map<String, Set<String>> aftersByBefore = new LinkedHashMap<>();
+		for(Replacement replacement : replacementOccurrenceMap.keySet()) {
+			beforesByAfter.computeIfAbsent(replacement.getAfter(), k -> new LinkedHashSet<>()).add(replacement.getBefore());
+			aftersByBefore.computeIfAbsent(replacement.getBefore(), k -> new LinkedHashSet<>()).add(replacement.getAfter());
+		}
+		Set<String> variables1 = new LinkedHashSet<>(operation1.getAllVariables());
+		Set<String> variables2 = new LinkedHashSet<>(operation2.getAllVariables());
+		for(Map.Entry<String, Set<String>> entry : beforesByAfter.entrySet()) {
+			String after = entry.getKey();
+			Set<String> befores = entry.getValue();
+			if(befores.size() < 2 || variables1.contains(after) || befores.contains(after)) {
+				continue;
+			}
+			Set<AbstractCodeMapping> references = new LinkedHashSet<>();
+			boolean allAttributes = true;
+			for(String before : befores) {
+				Replacement replacement = new Replacement(before, after, ReplacementType.VARIABLE_NAME);
+				if(allConsistentRenames.contains(replacement) || aftersByBefore.get(before).size() > 1 || variables2.contains(before) ||
+						!getVariableDeclaration1(replacement).isEmpty() || referenceMappedToOtherAddedAttribute(before, after)) {
+					allAttributes = false;
+					break;
+				}
+				references.addAll(replacementOccurrenceMap.get(replacement));
+			}
+			if(allAttributes && getVariableDeclaration2(new Replacement(befores.iterator().next(), after, ReplacementType.VARIABLE_NAME)) == null &&
+					!fieldAssignmentWithPreviouslyExistingParameter(references) && !fieldAssignmentToPreviouslyExistingAttribute(references)) {
+				candidateAttributeMerges.add(new CandidateMergeVariableRefactoring(befores, after, operation1, operation2, references));
+			}
+		}
+	}
+
+	//a removed attribute with a reference mapped to a reference of another added attribute is not merged into the after attribute, i.e., if(executionResult != null) -> if(!started)
+	//in reportCompletion of NodeTestTask in junit5 c1d682ae, where the unchanged neighbour attributes supporting executionResult -> started are missing from partial models
+	private boolean referenceMappedToOtherAddedAttribute(String before, String after) {
+		if(classDiff == null) {
+			return false;
+		}
+		String beforeName = before.startsWith(mapper.LANG1.THIS_DOT) ? before.substring(mapper.LANG1.THIS_DOT.length()) : before;
+		String afterName = after.startsWith(mapper.LANG2.THIS_DOT) ? after.substring(mapper.LANG2.THIS_DOT.length()) : after;
+		boolean removedAttribute = false;
+		for(UMLAttribute attribute : classDiff.getRemovedAttributes()) {
+			if(attribute.getName().equals(beforeName)) {
+				removedAttribute = true;
+				break;
+			}
+		}
+		if(!removedAttribute) {
+			return false;
+		}
+		for(AbstractCodeMapping mapping : mapper.getMappings()) {
+			String s1 = mapping.getFragment1().getString();
+			String s2 = mapping.getFragment2().getString();
+			if(ReplacementUtil.contains(s1, beforeName) && !ReplacementUtil.contains(s2, beforeName) && !ReplacementUtil.contains(s2, afterName)) {
+				for(UMLAttribute attribute : classDiff.getAddedAttributes()) {
+					if(!attribute.getName().equals(afterName) && ReplacementUtil.contains(s2, attribute.getName()) && !ReplacementUtil.contains(s1, attribute.getName())) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	//a local variable of a function nested in the mapped container replaced with a parameter the function already had is not a rename, i.e., chartEvent -> e
+	//in eventHandler(e) of Chart.js 312773ba, where var chartEvent = Chart.platform.createEvent(e, me.chart); is inlined
+	private boolean replacedWithPreexistingParameterOfNestedFunction(VariableDeclaration variableDeclaration1, VariableDeclarationContainer function1,
+			VariableDeclaration variableDeclaration2, VariableDeclarationContainer function2) {
+		return !variableDeclaration1.isParameter() && variableDeclaration2.isParameter() && !function2.equals(this.operation2) &&
+				function1 != null && function1.getParameterNameList().contains(variableDeclaration2.getVariableName());
 	}
 
 	//the variable is replaced with an attribute in the scope of its replaced declarations, but still used before them, i.e., dataset = dataset.prefetch(...) -> self._dataset = self._dataset.prefetch(...)
@@ -3640,6 +3767,18 @@ public class VariableReplacementAnalysis {
 				}
 			}
 		}
+		//a parameter of the function declaring the statements of the replacement, which is nested in the mapped container (see getVariableDeclaration2)
+		if(set.isEmpty()) {
+			for(AbstractCodeMapping mapping : mappings) {
+				if(mapping.getReplacements().contains(replacement) && mapping.getOperation1() != null && !mapping.getOperation1().equals(operation1)) {
+					for(VariableDeclaration parameter : mapping.getOperation1().getParameterDeclarationList()) {
+						if(parameter.getVariableName().equals(replacement.getBefore())) {
+							set.add(new SimpleEntry<>(parameter, mapping.getOperation1()));
+						}
+					}
+				}
+			}
+		}
 		for(VariableDeclaration parameter : operation1.getParameterDeclarationList()) {
 			if(parameter.getVariableName().equals(replacement.getBefore())) {
 				set.add(new SimpleEntry<>(parameter, operation1));
@@ -3713,6 +3852,17 @@ public class VariableReplacementAnalysis {
 				VariableDeclaration vd = mapping.getFragment2().searchVariableDeclaration(replacement.getAfter());
 				if(vd != null) {
 					return new SimpleEntry<>(vd, mapping.getOperation2());
+				}
+			}
+		}
+		//a parameter of the function declaring the statements of the replacement, which is nested in the mapped container, i.e., options of the method
+		//openFileChooser(options: FileChooserOptions) of an object literal in the lambda of compass 63036d30 createElectronFileInputBackend
+		for(AbstractCodeMapping mapping : mappings) {
+			if(mapping.getReplacements().contains(replacement) && mapping.getOperation2() != null && !mapping.getOperation2().equals(operation2)) {
+				for(VariableDeclaration parameter : mapping.getOperation2().getParameterDeclarationList()) {
+					if(parameter.getVariableName().equals(replacement.getAfter())) {
+						return new SimpleEntry<>(parameter, mapping.getOperation2());
+					}
 				}
 			}
 		}

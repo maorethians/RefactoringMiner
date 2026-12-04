@@ -6,6 +6,8 @@ import com.github.gumtreediff.utils.Pair;
 import gr.uom.java.xmi.UMLAttribute;
 import gr.uom.java.xmi.UMLClass;
 import gr.uom.java.xmi.UMLComment;
+import gr.uom.java.xmi.UMLTypeAlias;
+import gr.uom.java.xmi.diff.UMLTypeAliasDiff;
 import gr.uom.java.xmi.decomposition.AbstractCodeMapping;
 import gr.uom.java.xmi.decomposition.UMLOperationBodyMapper;
 import gr.uom.java.xmi.diff.*;
@@ -48,6 +50,8 @@ public class UnifiedModelDiffRefactoringsMatcher {
     }
 
     private void process() {
+        processModelDiffClassTypeAliasDiffs();
+        processModelDiffTypeAliasDiffs();
         processModelDiffCommentsMovedBetweenClasses();
         processModeldiffRefactorings();
         processModeldiffMovedAttributes();
@@ -77,6 +81,41 @@ public class UnifiedModelDiffRefactoringsMatcher {
                 //Basically, need to take one pair to find the locations of the comments. The For loop is just overkill.
 
             }
+        }
+    }
+
+    //the classes declared as type aliases in the same file, or the reverse, i.e., export interface Account extends User {} -> export type Account = User
+    private void processModelDiffClassTypeAliasDiffs() {
+        for (UMLClassTypeAliasDiff classTypeAliasDiff : modelDiff.getClassTypeAliasDiffList()) {
+            String srcPath = classTypeAliasDiff.getOriginalDeclaration().getLocationInfo().getFilePath();
+            String dstPath = classTypeAliasDiff.getNextDeclaration().getLocationInfo().getFilePath();
+            Constants LANG1 = new Constants(srcPath);
+            Constants LANG2 = new Constants(dstPath);
+            findDiffsAndApplyMatcher(srcPath, dstPath, new OptimizationAwareMatcher() {
+                @Override
+                void matchAndUpdateOptimizationStore(Tree src, Tree dst, ExtendedMultiMappingStore mappingStore) {
+                    new ClassDeclarationMatcher(optimizationData, null, LANG1, LANG2).processClassTypeAliasPair(src, dst, classTypeAliasDiff, mappingStore);
+                }
+            });
+        }
+    }
+
+    //the type aliases that stay in their namespace, while their file is renamed or moved, i.e., private typealias Action in the package
+    //mockwebserver3.internal.duplex, when MockDuplexResponseBody.kt is renamed to MockStreamHandler.kt (okhttp 34bb1253)
+    private void processModelDiffTypeAliasDiffs() {
+        for (UMLTypeAliasDiff typeAliasDiff : modelDiff.getTypeAliasDiffList()) {
+            UMLTypeAlias typeAlias1 = typeAliasDiff.getRemovedTypeAlias();
+            UMLTypeAlias typeAlias2 = typeAliasDiff.getAddedTypeAlias();
+            String srcPath = typeAlias1.getLocationInfo().getFilePath();
+            String dstPath = typeAlias2.getLocationInfo().getFilePath();
+            Constants LANG1 = new Constants(srcPath);
+            Constants LANG2 = new Constants(dstPath);
+            findDiffsAndApplyMatcher(srcPath, dstPath, new OptimizationAwareMatcher() {
+                @Override
+                void matchAndUpdateOptimizationStore(Tree src, Tree dst, ExtendedMultiMappingStore mappingStore) {
+                    new ClassDeclarationMatcher(optimizationData, null, LANG1, LANG2).processTypeAliasPair(src, dst, typeAlias1, typeAlias2, mappingStore);
+                }
+            });
         }
     }
 
@@ -112,6 +151,38 @@ public class UnifiedModelDiffRefactoringsMatcher {
                         findDiffsAndApplyMatcher(srcPath, dstPath, new JavaDocMatcher(originalClass.getJavadoc(), moveOperationRefactoring.getMovedOperation().getJavadoc(), moveOperationRefactoring.getBodyMapper().getJavadocDiff(), LANG1, LANG2));
                     }
                 }
+            }
+            else if ((refactoring instanceof MoveTypeAliasRefactoring move && move.getOriginalTypeAlias() instanceof UMLTypeAlias && move.getMovedTypeAlias() instanceof UMLTypeAlias) ||
+                    refactoring instanceof MoveAndRenameTypeAliasRefactoring)
+            {
+                //a type alias moved to another file, i.e., export type NotFoundCode = ... from contract.ts to http.ts (an object type alias moved as a type alias,
+                //which is a class, is matched with its UMLClassTypeAliasDiff)
+                UMLTypeAlias typeAlias1 = refactoring instanceof MoveTypeAliasRefactoring move ? (UMLTypeAlias) move.getOriginalTypeAlias() : ((MoveAndRenameTypeAliasRefactoring) refactoring).getOriginalTypeAlias();
+                UMLTypeAlias typeAlias2 = refactoring instanceof MoveTypeAliasRefactoring move ? (UMLTypeAlias) move.getMovedTypeAlias() : ((MoveAndRenameTypeAliasRefactoring) refactoring).getRenamedTypeAlias();
+                String srcPath = typeAlias1.getLocationInfo().getFilePath();
+                String dstPath = typeAlias2.getLocationInfo().getFilePath();
+                Constants LANG1 = new Constants(srcPath);
+                Constants LANG2 = new Constants(dstPath);
+                findDiffsAndApplyMatcher(srcPath, dstPath, new OptimizationAwareMatcher() {
+                    @Override
+                    void matchAndUpdateOptimizationStore(Tree src, Tree dst, ExtendedMultiMappingStore mappingStore) {
+                        new ClassDeclarationMatcher(optimizationData, null, LANG1, LANG2).processTypeAliasPair(src, dst, typeAlias1, typeAlias2, mappingStore);
+                    }
+                });
+            }
+            else if (refactoring instanceof ExtractTypeAliasRefactoring extract && extract.getDeclarationBefore() != null)
+            {
+                //the members of a type declaration extracted to a type alias, i.e., interface SortProps ... { ... } -> type CustomProps = { ... } (start-ui-web e94236ec)
+                String srcPath = extract.getDeclarationBefore().getLocationInfo().getFilePath();
+                String dstPath = extract.getExtractedTypeAlias().getLocationInfo().getFilePath();
+                Constants LANG1 = new Constants(srcPath);
+                Constants LANG2 = new Constants(dstPath);
+                findDiffsAndApplyMatcher(srcPath, dstPath, new OptimizationAwareMatcher() {
+                    @Override
+                    void matchAndUpdateOptimizationStore(Tree src, Tree dst, ExtendedMultiMappingStore mappingStore) {
+                        new ClassDeclarationMatcher(optimizationData, null, LANG1, LANG2).processExtractedTypeAlias(src, dst, extract, mappingStore);
+                    }
+                });
             }
             else if (refactoring instanceof MoveAttributeRefactoring)
             {
@@ -211,7 +282,11 @@ public class UnifiedModelDiffRefactoringsMatcher {
     }
 
     private void findDiffsAndApplyMatcher(String srcPath, String dstPath, OptimizationAwareMatcher matcher) {
-        Collection<ASTDiff> diffs = findAppends(diffSet, srcPath, dstPath, false);
+        //a diff of the same file pair, i.e., of a class merged into another class, takes the mappings alone,
+        //as the diffs of the other classes merged into the same class share only its destination file
+        Collection<ASTDiff> diffs = findAppends(diffSet, srcPath, dstPath, true);
+        if (diffs.isEmpty())
+            diffs = findAppends(diffSet, srcPath, dstPath, false);
         if (diffs.isEmpty()) {
             //This means that the there is no astDiff associated with the refactoring,
             //It could be a case of move from a deleted file to an added file which neither of them have an equivalent file in the other side.

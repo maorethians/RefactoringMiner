@@ -1,12 +1,16 @@
 package gr.uom.java.xmi;
 
 import gr.uom.java.xmi.diff.UMLClassDiff;
+import gr.uom.java.xmi.diff.UMLClassTypeAliasDiff;
 import gr.uom.java.xmi.diff.UMLModelDiff;
 import gr.uom.java.xmi.diff.UMLModuleDiff;
 import gr.uom.java.xmi.diff.UMLPackageInfoDiff;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ListIterator;
@@ -73,14 +77,33 @@ public class UMLModel {
     	realizationList.add(umlRealization);
     }
 
-    public UMLClass getClass(UMLClass umlClassFromOtherModel) {
-        ListIterator<UMLClass> it = classList.listIterator();
-        while(it.hasNext()) {
-            UMLClass umlClass = it.next();
+    public UMLClass getClass(UMLClass umlClassFromOtherModel, List<UMLClass> otherClassList) {
+        List<UMLClass> matches = new ArrayList<>();
+        for(UMLClass umlClass : classList) {
             if(umlClass.equals(umlClassFromOtherModel))
-                return umlClass;
+                matches.add(umlClass);
         }
-        return null;
+        if(matches.size() <= 1)
+            return matches.isEmpty() ? null : matches.get(0);
+        //the declarations merged under the same name, i.e., class Printer {...} and interface Printer extends GeneratorFunctions {} of TypeScript,
+        //are matched with the declaration of the same kind
+        List<UMLClass> sameKind = new ArrayList<>();
+        for(UMLClass umlClass : matches) {
+            if(umlClass.isInterface() == umlClassFromOtherModel.isInterface())
+                sameKind.add(umlClass);
+        }
+        if(sameKind.isEmpty())
+            return matches.get(0);
+        //the declarations merged under the same name and of the same kind, i.e., interface X {...} declared twice in a file of TypeScript,
+        //are matched in the order they are declared
+        int ordinal = 0;
+        for(UMLClass umlClass : otherClassList) {
+            if(umlClass == umlClassFromOtherModel)
+                break;
+            if(umlClass.equals(umlClassFromOtherModel) && umlClass.isInterface() == umlClassFromOtherModel.isInterface())
+                ordinal++;
+        }
+        return ordinal < sameKind.size() ? sameKind.get(ordinal) : sameKind.get(0);
     }
 
     public UMLPackageInfo getPackageInfo(UMLPackageInfo packageInfoFromOtherModel) {
@@ -169,15 +192,82 @@ public class UMLModel {
     	return null;
     }
 
+	//the C/C++ types without an equal class in the other model, paired with their variants in the closest preprocessor branches, i.e., struct Q {...} of #ifdef X[0]
+	//with the one of #ifdef X[0], or a struct Q {...} without a branch with the first of its variants, like the variants of the functions
+	private Map<UMLClass, UMLClass> preprocessorVariants(UMLModel umlModel) {
+		Map<UMLClass, UMLClass> pairs = new IdentityHashMap<>();
+		if(classList.stream().allMatch(c -> c.getPreprocessorBranch() == null) && umlModel.classList.stream().allMatch(c -> c.getPreprocessorBranch() == null)) {
+			return pairs;
+		}
+		Set<UMLClass> classes1 = new HashSet<>(classList);
+		Set<UMLClass> classes2 = new HashSet<>(umlModel.classList);
+		List<UMLClass> unmatched2 = new ArrayList<>();
+		for(UMLClass otherClass : umlModel.classList) {
+			if(!classes1.contains(otherClass)) {
+				unmatched2.add(otherClass);
+			}
+		}
+		List<UMLClass[]> candidates = new ArrayList<>();
+		for(UMLClass umlClass : classList) {
+			if(classes2.contains(umlClass)) {
+				continue;
+			}
+			for(UMLClass otherClass : unmatched2) {
+				if(umlClass.equalsIgnoringPreprocessorBranch(otherClass) && (umlClass.getPreprocessorBranch() != null || otherClass.getPreprocessorBranch() != null)) {
+					candidates.add(new UMLClass[] {umlClass, otherClass});
+				}
+			}
+		}
+		if(candidates.isEmpty()) {
+			return pairs;
+		}
+		//the closest variants are paired first, and the variants in branches equally close are paired in their order
+		candidates.sort(Comparator.comparingInt((UMLClass[] pair) -> -pair[0].commonPreprocessorBranches(pair[1])));
+		Set<UMLClass> pairedClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+		for(UMLClass[] pair : candidates) {
+			if(!pairs.containsKey(pair[0]) && !pairedClasses.contains(pair[1])) {
+				pairs.put(pair[0], pair[1]);
+				pairedClasses.add(pair[1]);
+			}
+		}
+		return pairs;
+	}
+
+	//the type aliases by their file and qualified name, i.e., src/app/account/account.types.ts#account.types.Account for type Account = User
+	private Map<String, UMLTypeAlias> typeAliasesBySourceFileAndName() {
+		Map<String, UMLTypeAlias> typeAliases = new LinkedHashMap<>();
+		for(UMLClass umlClass : classList) {
+			for(UMLTypeAlias typeAlias : umlClass.getTypeAliasList()) {
+				typeAliases.put(typeAlias.getSourceFile() + "#" + typeAlias.getName(), typeAlias);
+			}
+		}
+		return typeAliases;
+	}
+
 	public UMLModelDiff diff(UMLModel umlModel) throws RefactoringMinerTimedOutException {
     	UMLModelDiff modelDiff = new UMLModelDiff(this, umlModel);
+    	Map<UMLClass, UMLClass> preprocessorVariants = preprocessorVariants(umlModel);
+    	//a class declared as a type alias with the same name in the same file of the other model is paired with the type alias, like a common class,
+    	//i.e., export interface Account extends User {} -> export type Account = User
+    	Map<String, UMLTypeAlias> parentTypeAliases = this.typeAliasesBySourceFileAndName();
+    	Map<String, UMLTypeAlias> childTypeAliases = umlModel.typeAliasesBySourceFileAndName();
     	for(UMLClass umlClass : classList) {
-    		if(!umlModel.classList.contains(umlClass))
-    			modelDiff.reportRemovedClass(umlClass);
+    		if(!umlModel.classList.contains(umlClass) && !preprocessorVariants.containsKey(umlClass)) {
+    			UMLTypeAlias typeAlias = umlClass.isModule() ? null : childTypeAliases.get(umlClass.getSourceFile() + "#" + umlClass.getName());
+    			if(typeAlias != null)
+    				modelDiff.addUMLClassTypeAliasDiff(new UMLClassTypeAliasDiff(umlClass, typeAlias));
+    			else
+    				modelDiff.reportRemovedClass(umlClass);
+    		}
     	}
     	for(UMLClass umlClass : umlModel.classList) {
-    		if(!this.classList.contains(umlClass))
-    			modelDiff.reportAddedClass(umlClass);
+    		if(!this.classList.contains(umlClass) && !preprocessorVariants.containsValue(umlClass)) {
+    			UMLTypeAlias typeAlias = umlClass.isModule() ? null : parentTypeAliases.get(umlClass.getSourceFile() + "#" + umlClass.getName());
+    			if(typeAlias != null)
+    				modelDiff.addUMLClassTypeAliasDiff(new UMLClassTypeAliasDiff(typeAlias, umlClass));
+    			else
+    				modelDiff.reportAddedClass(umlClass);
+    		}
     	}
     	modelDiff.checkForMovedClasses(umlModel.repositoryDirectories, new UMLClassMatcher.Move());
     	modelDiff.checkForMovedClasses(umlModel.repositoryDirectories, new UMLClassMatcher.RelaxedMove());
@@ -220,7 +310,7 @@ public class UMLModel {
     			if(classJ.explicitStaticImportOrCall(classI.getName())) {
     				boolean cyclic = false;
     				if(umlModel.classList.contains(classI)) {
-    					UMLClass otherClassI = umlModel.getClass(classI);
+    					UMLClass otherClassI = umlModel.getClass(classI, classList);
     					if(otherClassI.explicitStaticImportOrCall(classJ.getName())) {
     						cyclic = true;
     					}
@@ -252,8 +342,9 @@ public class UMLModel {
     	//the removed and added operations of all classes are known before the bodies of the operations are mapped
     	List<UMLClassDiff> classDiffs = new ArrayList<>();
     	for(UMLClass umlClass : list) {
-    		if(umlModel.classList.contains(umlClass)) {
-    			UMLClassDiff classDiff = new UMLClassDiff(umlClass, umlModel.getClass(umlClass), modelDiff);
+    		UMLClass otherClass = umlModel.classList.contains(umlClass) ? umlModel.getClass(umlClass, classList) : preprocessorVariants.get(umlClass);
+    		if(otherClass != null) {
+    			UMLClassDiff classDiff = new UMLClassDiff(umlClass, otherClass, modelDiff);
     			classDiff.processOperationsBeforeBodies();
     			modelDiff.addClassDiffWithProcessedOperations(classDiff);
     			classDiffs.add(classDiff);

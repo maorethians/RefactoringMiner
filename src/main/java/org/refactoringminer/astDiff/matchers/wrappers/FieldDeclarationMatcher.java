@@ -1,6 +1,5 @@
 package org.refactoringminer.astDiff.matchers.wrappers;
 
-import com.github.gumtreediff.matchers.Mapping;
 import com.github.gumtreediff.tree.Tree;
 
 import gr.uom.java.xmi.UMLAttribute;
@@ -12,8 +11,8 @@ import org.refactoringminer.astDiff.models.OptimizationData;
 import org.refactoringminer.astDiff.utils.Constants;
 import org.refactoringminer.astDiff.utils.Helpers;
 import org.refactoringminer.astDiff.models.ExtendedMultiMappingStore;
-import org.refactoringminer.astDiff.matchers.TreeMatcher;
 import org.refactoringminer.astDiff.matchers.statement.LeafMatcher;
+import org.refactoringminer.astDiff.matchers.statement.ObjectTypeMatcher;
 import org.refactoringminer.astDiff.utils.TreeUtilFunctions;
 import org.refactoringminer.util.PathFileUtils;
 
@@ -21,7 +20,7 @@ import java.util.List;
 import java.util.Optional;
 
 /* Created by pourya on 2024-05-22*/
-public class FieldDeclarationMatcher extends OptimizationAwareMatcher implements TreeMatcher {
+public class FieldDeclarationMatcher extends OptimizationAwareMatcher {
 
 
     private final UMLAttribute originalAttribute;
@@ -70,6 +69,22 @@ public class FieldDeclarationMatcher extends OptimizationAwareMatcher implements
 
     public Tree getDstFieldDeclaration() {
         return dstFieldDeclaration;
+    }
+
+    //the template declarations around two concepts, with their keywords and parameters, i.e., template<typename T> in template<typename T> concept C = true;
+    private void matchTemplateDeclarations(Tree parent1, Tree parent2, ExtendedMultiMappingStore mappingStore) {
+        if (parent1 != null && parent1.getType().name.equals(LANG1.TEMPLATE_DECLARATION) &&
+                parent2 != null && parent2.getType().name.equals(LANG2.TEMPLATE_DECLARATION)) {
+            mappingStore.addMapping(parent1, parent2);
+            com.github.gumtreediff.utils.Pair<Tree, Tree> templates = Helpers.findPairOfType(parent1, parent2, LANG1.TEMPLATE_KEYWORD, LANG2.TEMPLATE_KEYWORD);
+            if (templates != null) {
+                mappingStore.addMapping(templates.first, templates.second);
+            }
+            com.github.gumtreediff.utils.Pair<Tree, Tree> templateParameterLists = Helpers.findPairOfType(parent1, parent2, LANG1.TEMPLATE_PARAMETER_LIST, LANG2.TEMPLATE_PARAMETER_LIST);
+            if (templateParameterLists != null) {
+                mappingStore.addMappingRecursively(templateParameterLists.first, templateParameterLists.second);
+            }
+        }
     }
 
     private void processFieldDeclaration(Tree srcTree, Tree dstTree, UMLAttribute srcUMLAttribute,UMLAttribute dstUMLAttribute, ExtendedMultiMappingStore mappingStore) {
@@ -124,6 +139,12 @@ public class FieldDeclarationMatcher extends OptimizationAwareMatcher implements
         }
         if (dstFieldDeclaration == null && dstAttr.getType().name.equals(LANG2.VARIABLE_DECLARATOR)) {
             dstFieldDeclaration = TreeUtilFunctions.getParentUntilType(dstAttr, LANG2.LEXICAL_DECLARATION);
+        }
+        //a C++ concept is its own declaration in its template declaration, i.e., concept C = true; in template<typename T> concept C = true;
+        if (srcFieldDeclaration == null && srcAttr.getType().name.equals(LANG1.CONCEPT_DEFINITION) && dstAttr.getType().name.equals(LANG2.CONCEPT_DEFINITION)) {
+            srcFieldDeclaration = srcAttr;
+            dstFieldDeclaration = dstAttr;
+            matchTemplateDeclarations(srcAttr.getParent(), dstAttr.getParent(), mappingStore);
         }
         //the C++ type definitions are their own declarations, i.e., typedef int T;
         if (srcFieldDeclaration == null) {
@@ -193,10 +214,12 @@ public class FieldDeclarationMatcher extends OptimizationAwareMatcher implements
         }
         ClassDeclarationMatcher.processParentInternalModule(srcFieldDeclaration, dstFieldDeclaration, mappingStore, LANG1, LANG2);
         if((srcAttr.getType().name.equals(LANG1.PROPERTY_SIGNATURE) && dstAttr.getType().name.equals(LANG2.PROPERTY_SIGNATURE)) ||
-                (srcAttr.getType().name.equals(LANG1.PUBLIC_FIELD_DEFINITION) && dstAttr.getType().name.equals(LANG2.PUBLIC_FIELD_DEFINITION)) ||
+                (LANG1.isFieldDefinition(srcAttr.getType().name) && LANG2.isFieldDefinition(dstAttr.getType().name)) ||
                 (srcAttr.getType().name.equals(LANG1.SHORTHAND_PROPERTY_IDENTIFIER) && dstAttr.getType().name.equals(LANG2.SHORTHAND_PROPERTY_IDENTIFIER)) ||
                 (srcAttr.getType().name.equals(LANG1.PAIR) && dstAttr.getType().name.equals(LANG2.PAIR)) ||
                 (srcAttr.getType().name.equals(LANG1.ENUM_ASSIGNMENT) && dstAttr.getType().name.equals(LANG2.ENUM_ASSIGNMENT)) ||
+                //the TypeScript enum members without initializers, i.e., LEADING in enum COMMENT_TYPE { LEADING, INNER, TRAILING }
+                (enumMemberName(srcAttr, LANG1) && enumMemberName(dstAttr, LANG2)) ||
                 (srcAttr.getType().name.equals(LANG1.SPREAD_ELEMENT) && dstAttr.getType().name.equals(LANG2.SPREAD_ELEMENT)) ||
                 (srcAttr.getType().name.equals(LANG1.INIT_DECLARATOR) && dstAttr.getType().name.equals(LANG2.INIT_DECLARATOR)) ||
                 (srcAttr.getType().name.equals(LANG1.ARRAY_DECLARATOR) && dstAttr.getType().name.equals(LANG2.ARRAY_DECLARATOR)) ||
@@ -298,6 +321,11 @@ public class FieldDeclarationMatcher extends OptimizationAwareMatcher implements
             if (srcType != null && dstType != null && srcType.isIsoStructuralTo(dstType)) {
                 mappingStore.addMappingRecursively(srcType,dstType);
             }
+            else if (srcType != null && dstType != null && srcType.getType().name.equals(LANG1.OBJECT_TYPE) && dstType.getType().name.equals(LANG2.OBJECT_TYPE)) {
+                //the members of a changed object type are matched by their names, and their comments are left to the comment matching,
+                //i.e., schemas: { ...; FillInView: {...} } -> schemas: { BoardEstimates: {...}; ...; FillInView: {...} }, where the comment of FillInView is not the comment of the added BoardEstimates
+                new ObjectTypeMatcher(LANG1, LANG2).match(srcType,dstType,mappingStore);
+            }
             else {
                 new LeafMatcher(LANG1, LANG2).match(srcType,dstType,mappingStore);
             }
@@ -313,6 +341,10 @@ public class FieldDeclarationMatcher extends OptimizationAwareMatcher implements
                 com.github.gumtreediff.utils.Pair<Tree, Tree> equalOperators = Helpers.findPairOfType(srcVarDeclaration,dstVarDeclaration, LANG1.EQUAL_OPERATOR, LANG2.EQUAL_OPERATOR);
                 if (equalOperators != null)
                     mappingStore.addMapping(equalOperators.first,equalOperators.second);
+                //the name of a class field follows its modifiers, i.e., propTypes in static propTypes = {...} (compass 5f1e7cdb create-index-modal.jsx)
+                com.github.gumtreediff.utils.Pair<Tree, Tree> propertyNames = Helpers.findPairOfType(srcVarDeclaration,dstVarDeclaration, LANG1.PROPERTY_IDENTIFIER, LANG2.PROPERTY_IDENTIFIER);
+                if (propertyNames != null)
+                    mappingStore.addMapping(propertyNames.first,propertyNames.second);
             }
             else
                 new LeafMatcher(LANG1, LANG2).match(srcVarDeclaration,dstVarDeclaration,mappingStore);
@@ -432,4 +464,9 @@ public class FieldDeclarationMatcher extends OptimizationAwareMatcher implements
         List<Tree> children = childrenAfterComments(tree, LANG);
         return children.isEmpty() ? null : children.get(0);
     }
+
+    private static boolean enumMemberName(Tree attribute, Constants LANG) {
+        return attribute.getType().name.equals(LANG.PROPERTY_IDENTIFIER) && attribute.getParent() != null && attribute.getParent().getType().name.equals(LANG.ENUM_BODY);
+    }
+
 }

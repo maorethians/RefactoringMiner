@@ -65,7 +65,18 @@ function createFoldingRanges(linesToFold) {
     ranges.push(new monaco.Range(start, 1, end, 1));
     return ranges;
 }
+// A move diff shows only the moved code, so the rest is hidden (folding is off for move diffs, see getEditorOptions).
+// Folding it instead would keep the first line of each folded range visible, and expanding it makes no sense here.
+function hideCodeOutsideTheMove(config, editor) {
+    const linesToHide = getLinesToFold(config, editor.getModel(), 0);
+    if (linesToHide.length > 0)
+        editor.setHiddenAreas(createFoldingRanges(linesToHide), 'moveDiff');
+}
 function setAllFoldings(config, leftEditor, rightEditor) {
+    if (config.moved) {
+        hideCodeOutsideTheMove(config, leftEditor);
+        hideCodeOutsideTheMove(config, rightEditor);
+    }
     const foldingRangeProvider = {
         provideFoldingRanges: (model, context, token) => {
             if (model.id !== config.id) return;
@@ -83,4 +94,55 @@ function setAllFoldings(config, leftEditor, rightEditor) {
     if (!monaco.languages.getLanguages().some(lang => lang.id === languageId && lang.foldingRangeProvider)) {
         monaco.languages.registerFoldingRangeProvider(languageId, foldingRangeProvider);
     }
+}
+
+//expanding collapsed code in one side expands the code mapped to it in the other side, so that the two sides do not drift apart
+function syncFoldings(config, leftEditor, rightEditor) {
+    const editors = [leftEditor, rightEditor];
+    const foldingModels = [];
+    let syncing = false;
+    editors.forEach((editor, index) => {
+        const folding = editor.getContribution('editor.contrib.folding');
+        if (!folding || !folding.getFoldingModel) return;
+        Promise.resolve(folding.getFoldingModel()).then(foldingModel => {
+            if (!foldingModel) return;
+            foldingModels[index] = foldingModel;
+            foldingModel.onDidChange(event => {
+                const other = foldingModels[1 - index];
+                if (syncing || !other || !event.collapseStateChanged) return;
+                const expanded = event.collapseStateChanged.filter(region => !region.isCollapsed);
+                if (expanded.length === 0) return;
+                const lines = mappedLines(config.mappings, index, expanded);
+                const regions = other.regions;
+                const toExpand = [];
+                for (let i = 0; i < regions.length; i++) {
+                    const start = regions.getStartLineNumber(i);
+                    const end = regions.getEndLineNumber(i);
+                    if (regions.isCollapsed(i) && lines.some(([from, to]) => from <= end && start <= to)) {
+                        toExpand.push(regions.toRegion(i));
+                    }
+                }
+                if (toExpand.length === 0) return;
+                syncing = true;
+                try {
+                    other.toggleCollapseState(toExpand);
+                }
+                finally {
+                    syncing = false;
+                }
+            });
+        });
+    });
+}
+//the lines, in the other side, of the code mapped to the code within the given regions of the side at the given index
+function mappedLines(mappings, index, regions) {
+    const lines = [];
+    mappings.forEach(mapping => {
+        const src = mapping[index];
+        const dst = mapping[1 - index];
+        if (regions.some(region => region.startLineNumber <= src.startLineNumber && src.endLineNumber <= region.endLineNumber)) {
+            lines.push([dst.startLineNumber, dst.endLineNumber]);
+        }
+    });
+    return lines;
 }

@@ -70,6 +70,10 @@ public class BodyMapperMatcher extends OptimizationAwareMatcher {
         for (UMLClassDiff nestedClassDiff : bodyMapper.getNestedClassDiffs()) {
             new ClassDiffMatcher(optimizationData, nestedClassDiff, true, Collections.emptyList(), LANG1, LANG2).match(srcTree, dstTree, mappingStore);
         }
+        //the type aliases declared in the functions and callbacks, paired by the model
+        if (bodyMapper.getTypeAliasListDiff().isPresent()) {
+            new ClassDeclarationMatcher(optimizationData, null, LANG1, LANG2).processTypeAliasList(srcTree, dstTree, bodyMapper.getTypeAliasListDiff().get(), mappingStore);
+        }
         if (bodyMapper.getAnonymousClassDiffs() != null) {
             for (UMLAnonymousClassDiff anonymousClassDiff : bodyMapper.getAnonymousClassDiffs()) {
                 new ClassAttrMatcher(optimizationData, anonymousClassDiff, LANG1, LANG2).match(srcTree,dstTree,mappingStore);
@@ -548,6 +552,11 @@ public class BodyMapperMatcher extends OptimizationAwareMatcher {
                 matched = Helpers.findPairOfType(srcStatementNode,dstStatementNode, LANG1.PATTERN_LIST, LANG2.PATTERN_LIST);
                 if (matched != null) {
                     mappingStore.addMapping(matched.first,matched.second);
+                    //the tuple pattern within the targets, i.e., for i, (name, param) in enumerate(params)
+                    Pair<Tree, Tree> tuplePatterns = Helpers.findPairOfType(matched.first,matched.second, LANG1.TUPLE_PATTERN, LANG2.TUPLE_PATTERN);
+                    if (tuplePatterns != null) {
+                        mappingStore.addMapping(tuplePatterns.first,tuplePatterns.second);
+                    }
                 }
                 matched = Helpers.findPairOfType(srcStatementNode,dstStatementNode, LANG1.OPENING_PARENTHESIS, LANG2.OPENING_PARENTHESIS);
                 if (matched != null) {
@@ -1117,6 +1126,11 @@ public class BodyMapperMatcher extends OptimizationAwareMatcher {
                     mappingStore.addMappingRecursively(asPatterns.first,asPatterns.second);
                 }
                 matchExceptionTypes(srcStatementNode, dstStatementNode, mappingStore, LANG1, LANG2);
+                //the tuple of the caught exception types, whose types are matched as expressions, i.e., except (NameError, TypeError):
+                Pair<Tree, Tree> tuples = Helpers.findPairOfType(srcStatementNode,dstStatementNode, LANG1.TUPLE, LANG2.TUPLE);
+                if (tuples != null) {
+                    mappingStore.addMapping(tuples.first,tuples.second);
+                }
                 Pair<Tree, Tree> opening = Helpers.findPairOfType(srcStatementNode,dstStatementNode, LANG1.OPENING_PARENTHESIS, LANG2.OPENING_PARENTHESIS);
                 if (opening != null) {
                     mappingStore.addMapping(opening.first,opening.second);
@@ -1445,6 +1459,9 @@ public class BodyMapperMatcher extends OptimizationAwareMatcher {
                 for(UMLOperationBodyMapper lambdaMapper : abstractCodeMapping.getLambdaMappers()) {
                     processBodyMapper(srcTree, dstTree, lambdaMapper, mappingStore, isPartOfExtractedMethod);
                 }
+                //the rest of the statement around the lambdas, i.e., return new ApolloClient({ link: new ApolloLink((operation) => ...) }),
+                //without the bodies of all its lambdas, as some of them have no mapper, i.e., the callbacks of .then() and .finally()
+                matchLeavesOutsideLambdas(srcTree, dstTree, srcStatementNode, dstStatementNode, abstractCodeMapping, mappingStore, true);
                 matchParentStatements(srcStatementNode, dstStatementNode, abstractCodeMapping, bodyMapper, mappingStore);
                 return;
             }
@@ -1867,8 +1884,26 @@ public class BodyMapperMatcher extends OptimizationAwareMatcher {
     //the leaves of a statement matched through its lambda mappers that are outside the lambda bodies, i.e., the lambdas, their parameters
     //and the arguments of the call other than the callbacks, while the leaves within the lambda bodies are left to the lambda mappers
     private void matchLeavesOutsideLambdas(Tree srcTree, Tree dstTree, Tree srcStatementNode, Tree dstStatementNode, AbstractCodeMapping abstractCodeMapping, ExtendedMultiMappingStore mappingStore) {
+        matchLeavesOutsideLambdas(srcTree, dstTree, srcStatementNode, dstStatementNode, abstractCodeMapping, mappingStore, false);
+    }
+
+    //allLambdaBodies: the bodies of all lambdas of the statements are excluded, not only the ones of the lambda mappers,
+    //while otherwise the leaves within the bodies of the lambdas without signature diff are matched, i.e., the story callbacks of storiesOf().add()
+    private void matchLeavesOutsideLambdas(Tree srcTree, Tree dstTree, Tree srcStatementNode, Tree dstStatementNode, AbstractCodeMapping abstractCodeMapping, ExtendedMultiMappingStore mappingStore, boolean allLambdaBodies) {
         List<LocationInfo> lambdas1 = new ArrayList<>();
         List<LocationInfo> lambdas2 = new ArrayList<>();
+        if(allLambdaBodies) {
+            for(LambdaExpressionObject lambda : abstractCodeMapping.getFragment1().getLambdas()) {
+                LocationInfo body = bodyLocation(lambda);
+                if(body != null)
+                    lambdas1.add(body);
+            }
+            for(LambdaExpressionObject lambda : abstractCodeMapping.getFragment2().getLambdas()) {
+                LocationInfo body = bodyLocation(lambda);
+                if(body != null)
+                    lambdas2.add(body);
+            }
+        }
         for(UMLOperationBodyMapper lambdaMapper : abstractCodeMapping.getLambdaMappers()) {
             if(lambdaMapper.getOperationSignatureDiff().isPresent()) {
                 LocationInfo body1 = bodyLocation(lambdaMapper.getOperationSignatureDiff().get().getRemovedOperation());
@@ -2035,10 +2070,22 @@ public class BodyMapperMatcher extends OptimizationAwareMatcher {
         return true;
     }
 
+    private static boolean containsObjectPattern(Tree tree, Constants LANG) {
+        for(Tree descendant : tree.getDescendants()) {
+            if(descendant.getType().name.equals(LANG.OBJECT_PATTERN)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static void processArrowFunction(Tree srcStatementNode, Tree dstStatementNode,
             ExtendedMultiMappingStore mappingStore, Constants LANG1, Constants LANG2) {
         Pair<Tree, Tree> formal_parameters = Helpers.findPairOfType(srcStatementNode,dstStatementNode, LANG1.FORMAL_PARAMETERS, LANG2.FORMAL_PARAMETERS);
-        if(formal_parameters != null && formal_parameters.first.isIsoStructuralTo(formal_parameters.second)) {
+        //the properties of an object pattern correspond by name, not by position, i.e., { tabs, activeTab, onSelectTab, ..., onTabChange } and
+        //{ tabs, activeTab, collectionInfo, onSelectTab, ... }, so they are matched by the parameters of the model, unless identical
+        if(formal_parameters != null && formal_parameters.first.isIsoStructuralTo(formal_parameters.second) &&
+                (!containsObjectPattern(formal_parameters.first, LANG1) || TreeUtilFunctions.isIsomorphicTo(formal_parameters.first, formal_parameters.second))) {
             mappingStore.addMappingRecursively(formal_parameters.first, formal_parameters.second);
         }
         else if(formal_parameters != null) {

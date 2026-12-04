@@ -10,7 +10,7 @@
 **File**: [data.json](https://github.com/tsantalis/RefactoringMiner/blob/master/src/test/resources/oracle/data.json)
 
 The original benchmark has been extended by adding newly supported refactoring types by RefactoringMiner.
-As of **November 20, 2026** the precision and recall of RefactoringMiner on this benchmark is:
+As of **November 29, 2026** the precision and recall of RefactoringMiner on this benchmark is:
 
 | Refactoring Type | TP | FP | FN | Precision | Recall |
 |:-----------------------|-----------:|--------:|--------:|--------:|--------:|
@@ -36,7 +36,7 @@ As of **November 20, 2026** the precision and recall of RefactoringMiner on this
 |Extract Subclass| 4  |  0  |  0  | 1.000  | 1.000|
 |Extract Class|109  |  0  |  0  | 1.000  | 1.000|
 |Extract And Move Method|138  |  0  | 59  | 1.000  | 0.701|
-|Move And Inline Method|12  |  0  |  4  | 1.000  | 0.750|
+|Move And Inline Method|13  |  0  |  4  | 1.000  | 0.765|
 |Replace Anonymous With Class| 8  |  0  |  0  | 1.000  | 1.000|
 |Rename Package|16  |  0  |  0  | 1.000  | 1.000|
 |Move Package|10  |  0  |  0  | 1.000  | 1.000|
@@ -46,10 +46,10 @@ As of **November 20, 2026** the precision and recall of RefactoringMiner on this
 |Inline Attribute| 9  |  0  |  0  | 1.000  | 1.000|
 |Rename Variable|349  |  2  | 11  | 0.994  | 0.969|
 |Rename Parameter|513  |  2  | 24  | 0.996  | 0.955|
-|Rename Attribute|149  |  0  |  8  | 1.000  | 0.949|
+|Rename Attribute|148  |  0  |  8  | 1.000  | 0.949|
 |Merge Variable| 6  |  0  |  0  | 1.000  | 1.000|
 |Merge Parameter|28  |  0  |  0  | 1.000  | 1.000|
-|Merge Attribute| 5  |  0  |  0  | 1.000  | 1.000|
+|Merge Attribute| 6  |  0  |  0  | 1.000  | 1.000|
 |Split Parameter| 7  |  0  |  0  | 1.000  | 1.000|
 |Split Attribute| 2  |  0  |  0  | 1.000  | 1.000|
 |Replace Variable With Attribute|127  |  0  |  0  | 1.000  | 1.000|
@@ -87,7 +87,7 @@ As of **November 20, 2026** the precision and recall of RefactoringMiner on this
 |Add Method Modifier|92  |  0  |  0  | 1.000  | 1.000|
 |Remove Method Modifier|112  |  0  |  0  | 1.000  | 1.000|
 |Add Attribute Modifier|142  |  0  |  0  | 1.000  | 1.000|
-|Remove Attribute Modifier|143  |  0  |  0  | 1.000  | 1.000|
+|Remove Attribute Modifier|142  |  0  |  0  | 1.000  | 1.000|
 |Add Variable Modifier|135  |  0  |  0  | 1.000  | 1.000|
 |Add Parameter Modifier|134  |  0  |  0  | 1.000  | 1.000|
 |Remove Variable Modifier|68  |  0  |  0  | 1.000  | 1.000|
@@ -234,14 +234,14 @@ Moreover, the benchmark has been extended with valid instances for the following
 * `Invert Condition`
 * `Split Parameter`
 
-As of **November 20, 2026** the precision and recall of RefactoringMiner on this benchmark is:
+As of **December 1, 2026** the precision and recall of RefactoringMiner on this benchmark is:
 
 | Refactoring Type | TP | FP | FN | Precision | Recall |
 |:-----------------------|-----------:|--------:|--------:|--------:|--------:|
-|**Total**|1165  |  3  |  2  | 0.997  | 0.998|
-|Extract Method|39  |  0  |  0  | 1.000  | 1.000|
+|**Total**|1169  |  3  |  2  | 0.997  | 0.998|
+|Extract Method|40  |  0  |  0  | 1.000  | 1.000|
 |Rename Class|13  |  0  |  0  | 1.000  | 1.000|
-|Move Attribute| 5  |  0  |  0  | 1.000  | 1.000|
+|Move Attribute| 7  |  0  |  0  | 1.000  | 1.000|
 |Rename Method|141  |  0  |  1  | 1.000  | 0.993|
 |Inline Method| 6  |  0  |  0  | 1.000  | 1.000|
 |Move Method|23  |  0  |  0  | 1.000  | 1.000|
@@ -265,7 +265,7 @@ As of **November 20, 2026** the precision and recall of RefactoringMiner on this
 |Replace Variable With Attribute| 3  |  0  |  0  | 1.000  | 1.000|
 |Replace Attribute With Variable| 2  |  0  |  0  | 1.000  | 1.000|
 |Parameterize Variable|17  |  0  |  0  | 1.000  | 1.000|
-|Localize Parameter|10  |  0  |  0  | 1.000  | 1.000|
+|Localize Parameter|11  |  0  |  0  | 1.000  | 1.000|
 |Parameterize Attribute| 1  |  0  |  0  | 1.000  | 1.000|
 |Change Variable Type|33  |  2  |  0  | 0.943  | 1.000|
 |Add Method Annotation|26  |  0  |  0  | 1.000  | 1.000|
@@ -307,11 +307,11 @@ Python commits may not always be syntactically valid, leading to parsing errors.
 
 **File**: [kotlin-dataset](https://github.com/tsantalis/RefactoringMiner/tree/master/src/test/resources/oracle/kotlin-dataset/data.json)
 
-As of **November 1, 2026** the precision and recall of RefactoringMiner on this benchmark is:
+As of **December 3, 2026** the precision and recall of RefactoringMiner on this benchmark is:
 
 | Refactoring Type | TP | FP | FN | Precision | Recall |
 |:-----------------------|-----------:|--------:|--------:|--------:|--------:|
-|**Total**|2104  |  4  |  0  | 0.998  | 1.000|
+|**Total**|2119  |  4  |  0  | 0.998  | 1.000|
 |Extract Method|10  |  0  |  0  | 1.000  | 1.000|
 |Rename Class|43  |  0  |  0  | 1.000  | 1.000|
 |Move Attribute|53  |  0  |  0  | 1.000  | 1.000|
@@ -340,8 +340,9 @@ As of **November 1, 2026** the precision and recall of RefactoringMiner on this 
 |Inline Attribute| 3  |  0  |  0  | 1.000  | 1.000|
 |Rename Variable|64  |  0  |  0  | 1.000  | 1.000|
 |Rename Parameter|76  |  0  |  0  | 1.000  | 1.000|
-|Rename Attribute|79  |  1  |  0  | 0.988  | 1.000|
+|Rename Attribute|80  |  1  |  0  | 0.988  | 1.000|
 |Merge Parameter| 1  |  0  |  0  | 1.000  | 1.000|
+|Merge Attribute| 2  |  0  |  0  | 1.000  | 1.000|
 |Split Parameter| 1  |  0  |  0  | 1.000  | 1.000|
 |Replace Variable With Attribute| 3  |  0  |  0  | 1.000  | 1.000|
 |Replace Attribute With Variable| 3  |  0  |  0  | 1.000  | 1.000|
@@ -373,12 +374,13 @@ As of **November 1, 2026** the precision and recall of RefactoringMiner on this 
 |Change Class Access Modifier|34  |  0  |  0  | 1.000  | 1.000|
 |Add Class Modifier| 7  |  0  |  0  | 1.000  | 1.000|
 |Remove Class Modifier| 2  |  0  |  0  | 1.000  | 1.000|
-|Change Type Declaration Kind|13  |  0  |  0  | 1.000  | 1.000|
+|Change Type Declaration Kind|17  |  0  |  0  | 1.000  | 1.000|
 |Replace Loop With Pipeline| 9  |  0  |  0  | 1.000  | 1.000|
 |Merge Class| 1  |  0  |  0  | 1.000  | 1.000|
 |Invert Condition| 2  |  0  |  0  | 1.000  | 1.000|
 |Merge Conditional| 2  |  0  |  0  | 1.000  | 1.000|
 |Move Code| 3  |  0  |  0  | 1.000  | 1.000|
+|Extract Type Alias| 8  |  0  |  0  | 1.000  | 1.000|
 
 ## JavaScript Benchmark
 **Source**: Mosabbir Khan Shiblu, "JsDiffer: Refactoring Detection in JavaScript," Master's thesis, Department of Computer Science and Software Engineering, Concordia University, November 2022. 

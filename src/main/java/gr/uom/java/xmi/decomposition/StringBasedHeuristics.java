@@ -3,12 +3,14 @@ package gr.uom.java.xmi.decomposition;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -208,10 +210,11 @@ public class StringBasedHeuristics {
 						declaration1.getVariableName().equals(declaration2.getVariableName()) && declaration1.equalType(declaration2)) {
 					return true;
 				}
-				//Java variable declaration replaced with Kotlin variable declaration with the same initializer, i.e., int b1 = 0; -> var b1 = 0, long delta = 0; -> var delta = 0L
+				//Java variable declaration replaced with Kotlin variable declaration with the same initializer, i.e., int b1 = 0; -> var b1 = 0, long delta = 0; -> var delta = 0L, boolean b = (x & 0x80) == 0x80; -> val b = x and 0x80 == 0x80
 				if(declaration1.getInitializer() != null && declaration2.getInitializer() != null &&
 						declaration1.getVariableName().equals(declaration2.getVariableName()) &&
-						declaration1.getInitializer().getString().equals(withoutKotlinLongSuffix(declaration2.getInitializer(), declaration1.getInitializer().getString()))) {
+						javaBitwiseOperatorsToKotlin(declaration1.getInitializer().getString(), declaration2.getInitializer().getString(), declaration1.getInitializer())
+							.equals(withoutKotlinLongSuffix(declaration2.getInitializer(), declaration1.getInitializer().getString()))) {
 					return true;
 				}
 			}
@@ -231,6 +234,8 @@ public class StringBasedHeuristics {
 					appliedReplacements.add(new Replacement(before, after, ReplacementType.VARIABLE_NAME));
 				}
 			}
+			//Java bitwise operators replaced with Kotlin infix functions, i.e., int b = value & 0x7f; -> val b = value and 0x7f
+			temp = javaBitwiseOperatorsToKotlin(temp, s2, statement1);
 			for(AbstractCall call : methodInvocations1) {
 				if((s1.contains(call.actualString()) || statement1.getString().contains(call.actualString())) && call.arguments.size() == 0 && !methodInvocations2.contains(call) &&
 						call.getName().equals("isEmpty") && s2.contains(".isNotEmpty()")) {
@@ -413,18 +418,18 @@ public class StringBasedHeuristics {
 					ss2 = ss2.replaceAll(",\\s*", ",");
 				}
 				if(!ss1.contains("!!") && ss2.contains("!!")) {
-					ss2 = ss2.replaceAll("!!", "");
+					ss2 = ss2.replace("!!", "");
 				}
 				if(!ss1.contains(" -= ") && ss2.contains(" -= ")) {
-					ss2 = ss2.replaceAll(" -= ", "-=");
+					ss2 = ss2.replace(" -= ", "-=");
 				}
 				if(!ss1.contains(" += ") && ss2.contains(" += ")) {
 					ss2 = ss2.replaceAll(" += ", "+=");
 				}
-				//the Java compound assignment with a bitwise operator is an assignment with a Kotlin infix function, i.e., b1 |= x; -> b1 = b1 or x
-				Matcher bitwiseAssignment2 = Pattern.compile("^(\\S+) = \\1 (or|and|xor) (.+)$").matcher(ss2);
+				//the Java compound assignment with a bitwise operator is an assignment with a Kotlin infix function, i.e., b1 |= x; -> b1 = b1 or x, value >>>= 7; -> value = value ushr 7
+				Matcher bitwiseAssignment2 = Pattern.compile("^(\\S+) = \\1 (or|and|xor|shl|shr|ushr) (.+)$").matcher(ss2);
 				if(bitwiseAssignment2.matches()) {
-					String operator = bitwiseAssignment2.group(2).equals("or") ? "|" : bitwiseAssignment2.group(2).equals("and") ? "&" : "^";
+					String operator = KOTLIN_TO_JAVA_BITWISE_OPERATORS.get(bitwiseAssignment2.group(2));
 					if(ss1.startsWith(bitwiseAssignment2.group(1) + operator + "=")) {
 						ss2 = bitwiseAssignment2.group(1) + operator + "=" + bitwiseAssignment2.group(3);
 					}
@@ -433,7 +438,7 @@ public class StringBasedHeuristics {
 					ss1 = ss1.replaceAll("\\(int\\)", "");
 				}
 				if(ss1.contains("new ") && !ss2.contains("new ")) {
-					ss1 = ss1.replaceAll("new ", "");
+					ss1 = ss1.replace("new ", "");
 				}
 				if(ss2.endsWith(".toInt()") && !ss1.endsWith(".toInt()")) {
 					ss2 = ss2.substring(0, ss2.length() - ".toInt()".length());
@@ -646,6 +651,46 @@ public class StringBasedHeuristics {
 			list.add(withoutQuotes.strip());
 		}
 		return list;
+	}
+
+	//the Java bitwise operators and their Kotlin infix functions, the longer shift operators first
+	private static final Map<String, String> KOTLIN_TO_JAVA_BITWISE_OPERATORS = new LinkedHashMap<>();
+	static {
+		KOTLIN_TO_JAVA_BITWISE_OPERATORS.put("ushr", ">>>");
+		KOTLIN_TO_JAVA_BITWISE_OPERATORS.put("shr", ">>");
+		KOTLIN_TO_JAVA_BITWISE_OPERATORS.put("shl", "<<");
+		KOTLIN_TO_JAVA_BITWISE_OPERATORS.put("and", "&");
+		KOTLIN_TO_JAVA_BITWISE_OPERATORS.put("or", "|");
+		KOTLIN_TO_JAVA_BITWISE_OPERATORS.put("xor", "^");
+	}
+
+	//the Java bitwise operators written as Kotlin infix functions, when the Kotlin code uses the infix function, i.e., (b & 0x80) == 0x80 -> b and 0x80 == 0x80
+	//the parentheses around a Java bitwise expression are dropped, when the Kotlin code has the expression without them, since an infix function binds tighter than a comparison
+	protected static String javaBitwiseOperatorsToKotlin(String s1, String s2, AbstractCodeFragment fragment1) {
+		String temp = javaBitwiseOperatorsToKotlin(s1, s2);
+		if(temp.equals(s1)) {
+			return s1;
+		}
+		for(LeafExpression parenthesized1 : fragment1.getParenthesizedExpressions()) {
+			String withParentheses = javaBitwiseOperatorsToKotlin(parenthesized1.getString(), s2);
+			String withoutParentheses = withParentheses.substring(1, withParentheses.length() - 1);
+			if(!withParentheses.equals(parenthesized1.getString()) && temp.contains(withParentheses) && !s2.contains(withParentheses) && s2.contains(withoutParentheses)) {
+				temp = temp.replace(withParentheses, withoutParentheses);
+			}
+		}
+		return temp;
+	}
+
+	private static String javaBitwiseOperatorsToKotlin(String s1, String s2) {
+		String temp = s1;
+		for(Map.Entry<String, String> entry : KOTLIN_TO_JAVA_BITWISE_OPERATORS.entrySet()) {
+			String javaOperator = " " + entry.getValue() + " ";
+			String kotlinOperator = " " + entry.getKey() + " ";
+			if(temp.contains(javaOperator) && s2.contains(kotlinOperator)) {
+				temp = temp.replace(javaOperator, kotlinOperator);
+			}
+		}
+		return temp;
 	}
 
 	private static boolean compatibleDiffs(String s1, String s2, ReplacementInfo info, String diff1, String diff2) {
@@ -1279,7 +1324,7 @@ public class StringBasedHeuristics {
 	protected static boolean differOnlyInFinalModifier(String s1, String s2, List<VariableDeclaration> variableDeclarations1, List<VariableDeclaration> variableDeclarations2, ReplacementInfo replacementInfo) {
 		return differOnlyInPrefix(s1, s2, "for(", "for(final ", "for(final ") ||
 				differOnlyInPrefix(s1, s2, "catch(", "catch(final ", "catch(final ") ||
-				variableDeclarationDifferInFinalModifer(s1, s2, variableDeclarations1, variableDeclarations2) ||
+				variableDeclarationDifferInFinalModifer(s1, s2, variableDeclarations1, variableDeclarations2, replacementInfo) ||
 				catchDifferInFinalModifierAndExceptionName(s1, s2, variableDeclarations1, variableDeclarations2, replacementInfo) ||
 				enhancedForDifferInFinalModifierAndFormalParameterName(s1, s2, variableDeclarations1, variableDeclarations2, replacementInfo);
 	}
@@ -1304,12 +1349,43 @@ public class StringBasedHeuristics {
 		return false;
 	}
 
-	private static boolean variableDeclarationDifferInFinalModifer(String s1, String s2, List<VariableDeclaration> variableDeclarations1, List<VariableDeclaration> variableDeclarations2) {
-		if(differOnlyInPrefix(s1, s2, "", "final ", "final ")) {
+	//the declaration keywords of JavaScript/TypeScript, i.e., let data = req.body; and const data = req.body;
+	private static final List<String> DECLARATION_KEYWORDS = List.of("var ", "let ", "const ");
+
+	private static boolean variableDeclarationDifferInFinalModifer(String s1, String s2, List<VariableDeclaration> variableDeclarations1, List<VariableDeclaration> variableDeclarations2, ReplacementInfo replacementInfo) {
+		if(differOnlyInPrefix(s1, s2, "", "final ", "final ") ||
+				(differOnlyInDeclarationKeyword(s1, s2) && !reassignedWithOriginalInitializer(variableDeclarations1, replacementInfo))) {
 			if(variableDeclarations1.size() > 0 && variableDeclarations1.size() == variableDeclarations2.size()) {
 				VariableDeclaration v1 = variableDeclarations1.get(0);
 				VariableDeclaration v2 = variableDeclarations2.get(0);
 				if(v1.getType().equals(v2.getType())) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	//the declaration is split into a declaration with another initializer and a later assignment of the original initializer,
+	//i.e., const startFloor = resolvedFloor; and let startFloor = preferredStartFloor; ... startFloor = resolvedFloor;
+	private static boolean reassignedWithOriginalInitializer(List<VariableDeclaration> variableDeclarations1, ReplacementInfo replacementInfo) {
+		if(variableDeclarations1.size() == 1 && variableDeclarations1.get(0).getInitializer() != null && !replacementInfo.getReplacements().isEmpty()) {
+			VariableDeclaration declaration = variableDeclarations1.get(0);
+			String assignment = declaration.getVariableName() + " = " + declaration.getInitializer().getString() + ";";
+			for(AbstractCodeFragment statement : replacementInfo.getStatements2()) {
+				if(statement.getString().strip().equals(assignment)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private static boolean differOnlyInDeclarationKeyword(String s1, String s2) {
+		for(String keyword1 : DECLARATION_KEYWORDS) {
+			for(String keyword2 : DECLARATION_KEYWORDS) {
+				if(!keyword1.equals(keyword2) && s1.startsWith(keyword1) && s2.startsWith(keyword2) &&
+						s1.substring(keyword1.length()).equals(s2.substring(keyword2.length()))) {
 					return true;
 				}
 			}
@@ -1466,8 +1542,8 @@ public class StringBasedHeuristics {
 				return true;
 			}
 			else {
-				String replaceWhitespace1 = s1.replaceAll("\s", "").replaceAll("\n", "").replaceAll(",", "");
-				String replaceWhitespace2 = s2.replaceAll("\s", "").replaceAll("\n", "").replaceAll(",", "");
+				String replaceWhitespace1 = s1.replace("\s", "").replace("\n", "").replace(",", "");
+				String replaceWhitespace2 = s2.replace("\s", "").replace("\n", "").replace(",", "");
 				if(replaceWhitespace1.equals(replaceWhitespace2)) {
 					return true;
 				}
@@ -1800,15 +1876,15 @@ public class StringBasedHeuristics {
 		String trimmedS2 = s2;
 		boolean noPrettyPrint = (LANG1.equals(Constants.TYPESCRIPT) && LANG2.equals(Constants.TYPESCRIPT)) || (LANG1.equals(Constants.KOTLIN) && LANG2.equals(Constants.KOTLIN)) || (LANG1.equals(Constants.CPP) && LANG2.equals(Constants.CPP));
 		if(noPrettyPrint) {
-			trimmedS1 = trimmedS1.replaceAll("\s", "");
-			trimmedS2 = trimmedS2.replaceAll("\s", "");
+			trimmedS1 = trimmedS1.replace("\s", "");
+			trimmedS2 = trimmedS2.replace("\s", "");
 		}
 		String commonSuffix = PrefixSuffixUtils.longestCommonSuffix(trimmedS1, trimmedS2);
 		for(Replacement replacement : replacementInfo.getReplacements()) {
 			if(commonSuffix.equals(replacement.getAfter() + LANG2.STATEMENT_TERMINATION)) {
 				return false;
 			}
-			if(commonSuffix.equals(replacement.getAfter().replaceAll("\s", "") + LANG2.STATEMENT_TERMINATION)) {
+			if(commonSuffix.equals(replacement.getAfter().replace("\s", "") + LANG2.STATEMENT_TERMINATION)) {
 				return false;
 			}
 		}
@@ -1818,8 +1894,8 @@ public class StringBasedHeuristics {
 				return true;
 			}
 			if(noPrettyPrint &&
-					s1.startsWith(LANG1.RETURN_SPACE) && s1.substring(LANG1.RETURN_SPACE.length(), s1.length()).replaceAll("\s", "").equals(commonSuffix) &&
-					s2.contains(LANG2.ASSIGNMENT) && s2.substring(s2.indexOf(LANG2.ASSIGNMENT)+LANG2.ASSIGNMENT.length(), s2.length()).replaceAll("\s", "").equals(commonSuffix)) {
+					s1.startsWith(LANG1.RETURN_SPACE) && s1.substring(LANG1.RETURN_SPACE.length(), s1.length()).replace("\s", "").equals(commonSuffix) &&
+					s2.contains(LANG2.ASSIGNMENT) && s2.substring(s2.indexOf(LANG2.ASSIGNMENT)+LANG2.ASSIGNMENT.length(), s2.length()).replace("\s", "").equals(commonSuffix)) {
 				return true;
 			}
 			if(s2.startsWith(LANG2.RETURN_SPACE) && s2.substring(LANG2.RETURN_SPACE.length(), s2.length()).equals(commonSuffix) &&
@@ -1827,8 +1903,8 @@ public class StringBasedHeuristics {
 				return true;
 			}
 			if(noPrettyPrint &&
-					s2.startsWith(LANG2.RETURN_SPACE) && s2.substring(LANG2.RETURN_SPACE.length(), s2.length()).replaceAll("\s", "").equals(commonSuffix) &&
-					s1.contains(LANG1.ASSIGNMENT) && s1.substring(s1.indexOf(LANG1.ASSIGNMENT)+LANG1.ASSIGNMENT.length(), s1.length()).replaceAll("\s", "").equals(commonSuffix)) {
+					s2.startsWith(LANG2.RETURN_SPACE) && s2.substring(LANG2.RETURN_SPACE.length(), s2.length()).replace("\s", "").equals(commonSuffix) &&
+					s1.contains(LANG1.ASSIGNMENT) && s1.substring(s1.indexOf(LANG1.ASSIGNMENT)+LANG1.ASSIGNMENT.length(), s1.length()).replace("\s", "").equals(commonSuffix)) {
 				return true;
 			}
 		}
@@ -1843,6 +1919,40 @@ public class StringBasedHeuristics {
 			}
 		}
 		return false;
+	}
+
+	//the strings differ only in the last elements of a braced initializer list, which one of them has more of, i.e., {a, b, c, 0}) and {a, b}),
+	//where the different part starts with a comma and is followed by the closing brace of the list
+	protected static boolean differOnlyInLastInitializerListElements(String s1, String s2) {
+		if(s1.equals(s2)) {
+			return false;
+		}
+		String longer = s1.length() > s2.length() ? s1 : s2;
+		String shorter = s1.length() > s2.length() ? s2 : s1;
+		String commonPrefix = PrefixSuffixUtils.longestCommonPrefix(longer, shorter);
+		String suffix = shorter.substring(commonPrefix.length());
+		if(!suffix.startsWith("}") || !longer.endsWith(suffix)) {
+			return false;
+		}
+		String elements = longer.substring(commonPrefix.length(), longer.length() - suffix.length());
+		return elements.startsWith(",") && balancedBrackets(elements);
+	}
+
+	//the brackets, parentheses and braces of the code are balanced
+	private static boolean balancedBrackets(String code) {
+		int depth = 0;
+		for(char c : code.toCharArray()) {
+			if(c == '(' || c == '[' || c == '{') {
+				depth++;
+			}
+			else if(c == ')' || c == ']' || c == '}') {
+				depth--;
+				if(depth < 0) {
+					return false;
+				}
+			}
+		}
+		return depth == 0;
 	}
 
 	protected static boolean equalAfterNewArgumentAdditions(String s1, String s2, ReplacementInfo replacementInfo,
@@ -2601,13 +2711,13 @@ public class StringBasedHeuristics {
 				List<String> tokens2 = Arrays.asList(SPLIT_COMMA_PATTERN.split(s2));
 				List<String> commonTokens = new ArrayList<>();
 				for(String token1 : tokens1) {
-					String token1WithoutDoubleQuotes = token1.replaceAll("\"", "");
+					String token1WithoutDoubleQuotes = token1.replace("\"", "");
 					if(tokens2.contains(token1)) {
 						commonTokens.add(token1);
 					}
 					else {
 						for(String token2 : tokens2) {
-							String token2WithoutDoubleQuotes = token2.replaceAll("\"", "");
+							String token2WithoutDoubleQuotes = token2.replace("\"", "");
 							if(token2WithoutDoubleQuotes.contains(token1WithoutDoubleQuotes)) {
 								commonTokens.add(token1);
 								break;
@@ -2656,13 +2766,13 @@ public class StringBasedHeuristics {
 				List<String> commonTokens = new ArrayList<>();
 				for(String token1 : tokens1) {
 					if(!token1.isEmpty()) {
-						String token1WithoutDoubleQuotes = token1.replaceAll("\"", "");
+						String token1WithoutDoubleQuotes = token1.replace("\"", "");
 						if(tokens2.contains(token1)) {
 							commonTokens.add(token1);
 						}
 						else {
 							for(String token2 : tokens2) {
-								String token2WithoutDoubleQuotes = token2.replaceAll("\"", "");
+								String token2WithoutDoubleQuotes = token2.replace("\"", "");
 								if(token2WithoutDoubleQuotes.contains(token1WithoutDoubleQuotes)) {
 									commonTokens.add(token1);
 									break;
@@ -3001,11 +3111,11 @@ public class StringBasedHeuristics {
 			if(statement1.getStringLiterals().size() <= statement2.getStringLiterals().size()) {
 				for(LeafExpression expr1 : statement1.getStringLiterals()) {
 					String token1 = expr1.getString();
-					String token1WithoutDoubleQuotes = token1.replaceAll("\"", "").trim();
+					String token1WithoutDoubleQuotes = token1.replace("\"", "").trim();
 					for(LeafExpression expr2 : statement2.getStringLiterals()) {
 						String token2 = expr2.getString();
 						if(!token1.equals(token2)) {
-							String token2WithoutDoubleQuotes = token2.replaceAll("\"", "").trim();
+							String token2WithoutDoubleQuotes = token2.replace("\"", "").trim();
 							if(token1WithoutDoubleQuotes.contains(token2WithoutDoubleQuotes) || token2WithoutDoubleQuotes.contains(token1WithoutDoubleQuotes)) {
 								LeafMapping leafMapping = new LeafMapping(expr1, expr2, container1, container2);
 								r.addSubExpressionMapping(leafMapping);
@@ -3017,11 +3127,11 @@ public class StringBasedHeuristics {
 			else {
 				for(LeafExpression expr2 : statement2.getStringLiterals()) {
 					String token2 = expr2.getString();
-					String token2WithoutDoubleQuotes = token2.replaceAll("\"", "").trim();
+					String token2WithoutDoubleQuotes = token2.replace("\"", "").trim();
 					for(LeafExpression expr1 : statement1.getStringLiterals()) {
 						String token1 = expr1.getString();
 						if(!token1.equals(token2)) {
-							String token1WithoutDoubleQuotes = token1.replaceAll("\"", "").trim();
+							String token1WithoutDoubleQuotes = token1.replace("\"", "").trim();
 							if(token1WithoutDoubleQuotes.contains(token2WithoutDoubleQuotes) || token2WithoutDoubleQuotes.contains(token1WithoutDoubleQuotes)) {
 								LeafMapping leafMapping = new LeafMapping(expr1, expr2, container1, container2);
 								r.addSubExpressionMapping(leafMapping);
@@ -3568,8 +3678,8 @@ public class StringBasedHeuristics {
 				}
 			}
 			if(variableRename && rightHandSideReplacement && !typeParameterRename) {
-				String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(variableName1);
-				String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(variableName2);
+				String[] tokens1 = LeafType.splitCamelCase(variableName1);
+				String[] tokens2 = LeafType.splitCamelCase(variableName2);
 				int commonTokens = 0;
 				for(String token1 : tokens1) {
 					for(String token2 : tokens2) {
@@ -3586,6 +3696,16 @@ public class StringBasedHeuristics {
 						return true;
 					}
 				}
+			}
+			//without declared types, the initializer is the only evidence, so the same call initialized with a constant instead of a value, or the opposite, is another variable,
+			//i.e., const previousWatchQueryOptionsRef = useRef(watchQueryOptions); and const didPreviouslySuspend = useRef(false);
+			//unlike arguments replaced with other values, i.e., var pointLabeFont = helpers.fontString(pointLabelFontSize, ...); and var font = helpers.fontString(fontSize, ...);
+			//a declared type is evidence of its own, i.e., LogRotationControl logRotationControl = mock(LogRotationControl.class); and StoreFlusher storeFlusher = mock(StoreFlusher.class);
+			if(variableRename && inv1 instanceof OperationInvocation && inv2 instanceof OperationInvocation &&
+					untypedDeclaration(statement1) && untypedDeclaration(statement2) &&
+					inv1.getName().equals(inv2.getName()) && Objects.equals(inv1.getExpression(), inv2.getExpression()) &&
+					argumentsReplacedBetweenValueAndConstant(inv1, inv2, statement1, statement2)) {
+				return true;
 			}
 			if(variableRename && inv1 != null && inv2 != null && inv1.differentExpressionNameAndArguments(inv2)) {
 				if(inv1.arguments().size() > inv2.arguments().size()) {
@@ -3629,6 +3749,41 @@ public class StringBasedHeuristics {
 			}
 			if(variableRename && rightHandSideReplacement) {
 				return true;
+			}
+		}
+		return false;
+	}
+
+	//the declared variable has no written type, as in JavaScript/TypeScript, Kotlin and Python, or Java var
+	private static boolean untypedDeclaration(AbstractCodeFragment statement) {
+		if(statement.getVariableDeclarations().size() != 1) {
+			return false;
+		}
+		VariableDeclaration declaration = statement.getVariableDeclarations().get(0);
+		return !declaration.hasDeclaredType() || declaration.getType().getClassType().equals("var");
+	}
+
+	//every argument is a literal on exactly one side, i.e., useRef(watchQueryOptions) and useRef(false)
+	private static boolean argumentsReplacedBetweenValueAndConstant(AbstractCall call1, AbstractCall call2, AbstractCodeFragment statement1, AbstractCodeFragment statement2) {
+		List<String> arguments1 = call1.arguments();
+		List<String> arguments2 = call2.arguments();
+		if(arguments1.isEmpty() || arguments1.size() != arguments2.size()) {
+			return false;
+		}
+		for(int i=0; i<arguments1.size(); i++) {
+			if(isLiteral(arguments1.get(i), statement1) == isLiteral(arguments2.get(i), statement2)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static boolean isLiteral(String expression, AbstractCodeFragment statement) {
+		for(List<LeafExpression> literals : List.of(statement.getStringLiterals(), statement.getCharLiterals(), statement.getNumberLiterals(), statement.getNullLiterals(), statement.getBooleanLiterals())) {
+			for(LeafExpression literal : literals) {
+				if(literal.getString().equals(expression)) {
+					return true;
+				}
 			}
 		}
 		return false;
@@ -3866,7 +4021,13 @@ public class StringBasedHeuristics {
 				}
 				AbstractCall invocation1 = initializer1.invocationCoveringEntireFragment();
 				AbstractCall invocation2 = initializer2.invocationCoveringEntireFragment();
-				if(invocation1 != null && invocation2 != null && invocation1.getCoverage().equals(StatementCoverageType.CAST_CALL) != invocation2.getCoverage().equals(StatementCoverageType.CAST_CALL)) {
+				//a cast added to or removed from the same call keeps the initializer, i.e., Analysis x = analyzer.check(d) -> Success y = (Success) analyzer.check(d),
+				//unless a variable is still declared on the other side, as the call result is then unwrapped differently into it,
+				//i.e., String dataStore = (String) getAnnotationValue(repo, "dataStore") -> AnnotationValue dataStoreValue = getAnnotationValue(repo, "dataStore"); String dataStore = dataStoreValue.getValue().toString();
+				boolean sameCallWithCastChange = invocation1 != null && invocation2 != null && invocation1.actualString().equals(invocation2.actualString()) &&
+						container1.getVariableDeclaration(v2.getVariableName()) == null && container2.getVariableDeclaration(v1.getVariableName()) == null;
+				if(invocation1 != null && invocation2 != null && invocation1.getCoverage().equals(StatementCoverageType.CAST_CALL) != invocation2.getCoverage().equals(StatementCoverageType.CAST_CALL) &&
+						!sameCallWithCastChange) {
 					initializerReplacement = true;
 				}
 			}
@@ -3881,6 +4042,13 @@ public class StringBasedHeuristics {
 					variableRename = true;
 				else if(initializer1 != null && initializer1.getExpression().equals(replacement.getBefore()) &&
 						initializer2 != null && initializer2.getExpression().equals(replacement.getAfter())) {
+					initializerReplacement = true;
+				}
+				//a changed call nested in one initializer stands for the other entire initializer, as the call around it is dropped,
+				//i.e., storyEstimatesSchema = object({ ..., state: literal("open", "closed"), ... }) -> boardFieldSchema = literal("story_points", "priority", "risk")
+				else if(initializer1 != null && initializer2 != null &&
+						(nestedCallReplacedWithEntireInitializer(replacement.getBefore(), replacement.getAfter(), initializer1, initializer2) ||
+						nestedCallReplacedWithEntireInitializer(replacement.getAfter(), replacement.getBefore(), initializer2, initializer1))) {
 					initializerReplacement = true;
 				}
 			}
@@ -3910,6 +4078,20 @@ public class StringBasedHeuristics {
 				return true;
 			}
 			if(type1.equals(type2) && type1.getClassType().equals("int") && variableRename && initializerReplacement) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean nestedCallReplacedWithEntireInitializer(String nested, String entire, AbstractExpression initializer1, AbstractExpression initializer2) {
+		AbstractCall call1 = initializer1.invocationCoveringEntireFragment();
+		AbstractCall call2 = initializer2.invocationCoveringEntireFragment();
+		if(call1 == null || call2 == null || call1.getName().equals(call2.getName()) || !entire.equals(call2.actualString())) {
+			return false;
+		}
+		for(AbstractCall call : initializer1.getMethodInvocations()) {
+			if(call != call1 && call.actualString().equals(nested)) {
 				return true;
 			}
 		}
@@ -4229,6 +4411,8 @@ public class StringBasedHeuristics {
 
 	protected static Set<String> subConditionIntersection(List<String> subConditionsAsList1, List<String> subConditionsAsList2, ReplacementInfo info, Constants LANG1, Constants LANG2) {
 		Set<String> intersection = new LinkedHashSet<String>();
+		//the sub-conditions of the second list with the initializers of variables inlined, computed once for all the sub-conditions of the first list
+		Map<String, Set<String>> initializerReplacements = new HashMap<String, Set<String>>();
 		for(String c1 : subConditionsAsList1) {
 			for(String c2 : subConditionsAsList2) {
 				if(c1.equals(c2)) {
@@ -4343,21 +4527,26 @@ public class StringBasedHeuristics {
 					}
 				}
 				else if(info != null) {
-					for(AbstractCodeFragment fragment2 : info.getStatements2()) {
-						for(VariableDeclaration vd : fragment2.getVariableDeclarations()) {
-							if(vd.getInitializer() != null && ReplacementUtil.contains(c2, vd.getVariableName())) {
-								String tmp2 = ReplacementUtil.performReplacement(c2, vd.getVariableName(), vd.getInitializer().getString());
-								if(c1.equals(tmp2)) {
-									intersection.add(c1);
-									break;
-								}
-							}
-						}
+					if(initializerReplacements.computeIfAbsent(c2, c -> inlinedInitializers(c, info)).contains(c1)) {
+						intersection.add(c1);
 					}
 				}
 			}
 		}
 		return intersection;
+	}
+
+	//c2 with a variable declared with an initializer in the statements of the second container replaced by the initializer
+	private static Set<String> inlinedInitializers(String c2, ReplacementInfo info) {
+		Set<String> result = new HashSet<String>();
+		for(AbstractCodeFragment fragment2 : info.getStatements2()) {
+			for(VariableDeclaration vd : fragment2.getVariableDeclarations()) {
+				if(vd.getInitializer() != null && ReplacementUtil.contains(c2, vd.getVariableName())) {
+					result.add(ReplacementUtil.performReplacement(c2, vd.getVariableName(), vd.getInitializer().getString()));
+				}
+			}
+		}
+		return result;
 	}
 
 	private static int checkForInvertedConditionals(List<String> subConditionsAsList1, List<String> subConditionsAsList2, ReplacementInfo info, Constants LANG1, Constants LANG2) {
@@ -4591,6 +4780,13 @@ public class StringBasedHeuristics {
 			String OR1 = LANG1.OR.strip();
 			String AND2 = LANG2.AND.strip();
 			String OR2 = LANG2.OR.strip();
+			//statement1 only declares variables without initializers, i.e., the hoisted var a, b; of generated JavaScript,
+			//so the sub-conditions of s1 come only from its variables replaced with conditional expressions
+			List<VariableDeclaration> declarations1 = statement1.getVariableDeclarations();
+			if(!declarations1.isEmpty() && declarations1.stream().allMatch(v -> v.getInitializer() == null) &&
+					(s1.contains(OR1) || s1.contains(AND1)) && !statement1.getString().contains(OR1) && !statement1.getString().contains(AND1)) {
+				return false;
+			}
 			boolean containLogicalOperator = s1.contains(OR1) || s1.contains(AND1) || s2.contains(OR2) || s2.contains(AND2);
 			boolean containsNotOperator = containsNotOperator(s1, statement1, LANG1) != containsNotOperator(s2, statement2, LANG2);
 			if(call1 == null)
@@ -4622,158 +4818,8 @@ public class StringBasedHeuristics {
 				Map<String, List<LeafExpression>> subConditionMap1 = new LinkedHashMap<>();
 				Map<String, List<LeafExpression>> subConditionMap2 = new LinkedHashMap<>();
 				Map<String, List<LeafExpression>> subConditionMap = null;
-				if(ternaryConditions && (!containLogicalOperator || statement1 instanceof AbstractExpression)) {
-					if((ternaryConditionals1.isEmpty() && ternaryConditionals2.size() > 0) || statement1.getTernaryOperatorExpressions().size() < statement2.getTernaryOperatorExpressions().size()) {
-						String conditional1 = prepareConditional(s1, LANG1);
-						if(statement1.getTernaryOperatorExpressions().size() > 0) {
-							List<LeafExpression> leafExpressions = statement1.findExpression(conditional1);
-							if(leafExpressions.size() > 0) {
-								subConditionMap1.put(conditional1, leafExpressions);
-								subConditionsAsList1.add(conditional1);
-							}
-						}
-						String[] subConditions1 = SPLIT_CONDITIONAL_PATTERN.split(conditional1);
-						for(String s : subConditions1) {
-							String trimmed = s.trim();
-							subConditionsAsList1.add(trimmed);
-							List<LeafExpression> leafExpressions = statement1.findExpression(trimmed);
-							if(leafExpressions.size() > 0) {
-								subConditionMap1.put(trimmed, leafExpressions);
-							}
-						}
-						if(statement1.getTernaryOperatorExpressions().size() > 0) {
-							for(TernaryOperatorExpression expr2 : statement2.getTernaryOperatorExpressions()) {
-								String conditional2 = prepareConditional(expr2.getString(), LANG2);
-								List<LeafExpression> leafExpressions = statement2.findExpression(conditional2);
-								if(leafExpressions.size() > 0) {
-									subConditionMap2.put(conditional2, leafExpressions);
-									subConditionsAsList2.add(conditional2);
-								}
-							}
-						}
-						for(String ternaryConditional : ternaryConditionals2) {
-							String conditional2 = prepareConditional(ternaryConditional, LANG2);
-							String[] subConditions2 = SPLIT_CONDITIONAL_PATTERN.split(conditional2);
-							for(String s : subConditions2) {
-								String trimmed = s.trim();
-								subConditionsAsList2.add(trimmed);
-								List<LeafExpression> leafExpressions = statement2.findExpression(trimmed);
-								LeafExpression expressionMatchingTernaryComponent = null;
-								int matchCount = 0;
-								for(LeafExpression l : leafExpressions) {
-									for(TernaryOperatorExpression ternary : statement2.getTernaryOperatorExpressions()) {
-										if(l.getLocationInfo().equals(ternary.getCondition().getLocationInfo())) {
-											expressionMatchingTernaryComponent = l;
-											matchCount++;
-										}
-										if(l.getLocationInfo().equals(ternary.getThenExpression().getLocationInfo())) {
-											expressionMatchingTernaryComponent = l;
-											matchCount++;
-										}
-										if(l.getLocationInfo().equals(ternary.getElseExpression().getLocationInfo())) {
-											expressionMatchingTernaryComponent = l;
-											matchCount++;
-										}
-									}
-								}
-								if(leafExpressions.size() > 0) {
-									if(matchCount == 1) {
-										subConditionMap2.put(trimmed, List.of(expressionMatchingTernaryComponent));
-									}
-									else {
-										subConditionMap2.put(trimmed, leafExpressions);
-									}
-								}
-							}
-						}
-					}
-					else if((ternaryConditionals2.isEmpty() && ternaryConditionals1.size() > 0) || statement1.getTernaryOperatorExpressions().size() > statement2.getTernaryOperatorExpressions().size()) {
-						if(statement2.getTernaryOperatorExpressions().size() > 0) {
-							for(TernaryOperatorExpression expr1 : statement1.getTernaryOperatorExpressions()) {
-								String conditional1 = prepareConditional(expr1.getString(), LANG1);
-								List<LeafExpression> leafExpressions = statement1.findExpression(conditional1);
-								if(leafExpressions.size() > 0) {
-									subConditionMap1.put(conditional1, leafExpressions);
-									subConditionsAsList1.add(conditional1);
-								}
-							}
-						}
-						for(String ternaryConditional : ternaryConditionals1) {
-							String conditional1 = prepareConditional(ternaryConditional, LANG1);
-							String[] subConditions1 = SPLIT_CONDITIONAL_PATTERN.split(conditional1);
-							for(String s : subConditions1) {
-								String trimmed = s.trim();
-								subConditionsAsList1.add(trimmed);
-								List<LeafExpression> leafExpressions = statement1.findExpression(trimmed);
-								LeafExpression expressionMatchingTernaryComponent = null;
-								int matchCount = 0;
-								for(LeafExpression l : leafExpressions) {
-									for(TernaryOperatorExpression ternary : statement1.getTernaryOperatorExpressions()) {
-										if(l.getLocationInfo().equals(ternary.getCondition().getLocationInfo())) {
-											expressionMatchingTernaryComponent = l;
-											matchCount++;
-										}
-										if(l.getLocationInfo().equals(ternary.getThenExpression().getLocationInfo())) {
-											expressionMatchingTernaryComponent = l;
-											matchCount++;
-										}
-										if(l.getLocationInfo().equals(ternary.getElseExpression().getLocationInfo())) {
-											expressionMatchingTernaryComponent = l;
-											matchCount++;
-										}
-									}
-								}
-								if(leafExpressions.size() > 0) {
-									if(matchCount == 1) {
-										subConditionMap1.put(trimmed, List.of(expressionMatchingTernaryComponent));
-									}
-									else {
-										subConditionMap1.put(trimmed, leafExpressions);
-									}
-								}
-							}
-						}
-						String conditional2 = prepareConditional(s2, LANG2);
-						if(statement2.getTernaryOperatorExpressions().size() > 0) {
-							List<LeafExpression> leafExpressions = statement2.findExpression(conditional2);
-							if(leafExpressions.size() > 0) {
-								subConditionMap2.put(conditional2, leafExpressions);
-								subConditionsAsList2.add(conditional2);
-							}
-						}
-						String[] subConditions2 = SPLIT_CONDITIONAL_PATTERN.split(conditional2);
-						for(String s : subConditions2) {
-							String trimmed = s.trim();
-							subConditionsAsList2.add(trimmed);
-							List<LeafExpression> leafExpressions = statement2.findExpression(trimmed);
-							if(leafExpressions.size() > 0) {
-								subConditionMap2.put(trimmed, leafExpressions);
-							}
-						}
-					}
-				}
-				else {
-					String conditional1 = prepareConditional(s1, LANG1);
-					String conditional2 = prepareConditional(s2, LANG2);
-					String[] subConditions1 = SPLIT_CONDITIONAL_PATTERN.split(conditional1);
-					String[] subConditions2 = SPLIT_CONDITIONAL_PATTERN.split(conditional2);
-					for(String s : subConditions1) {
-						String trimmed = s.trim();
-						subConditionsAsList1.add(trimmed);
-						List<LeafExpression> leafExpressions = statement1.findExpression(trimmed);
-						if(leafExpressions.size() > 0) {
-							subConditionMap1.put(trimmed, leafExpressions);
-						}
-					}
-					for(String s : subConditions2) {
-						String trimmed = s.trim();
-						subConditionsAsList2.add(trimmed);
-						List<LeafExpression> leafExpressions = statement2.findExpression(trimmed);
-						if(leafExpressions.size() > 0) {
-							subConditionMap2.put(trimmed, leafExpressions);
-						}
-					}
-				}
+				collectSubConditions(s1, s2, statement1, statement2, ternaryConditionals1, ternaryConditionals2, ternaryConditions, containLogicalOperator, SPLIT_CONDITIONAL_PATTERN, LANG1, LANG2,
+						subConditionsAsList1, subConditionsAsList2, subConditionMap1, subConditionMap2);
 				Set<String> intersection = subConditionIntersection(subConditionsAsList1, subConditionsAsList2, info, LANG1, LANG2);
 				Set<String> intersection2 = null;
 				int matches = matchCount(intersection, info, statement1, statement2, LANG1, LANG2);
@@ -5294,6 +5340,166 @@ public class StringBasedHeuristics {
 			}
 		}
 		return false;
+	}
+
+	//the sub-conditions of the two statements, split at the logical and ternary operators, and the expressions of each statement matching them;
+	//separate from commonConditional to keep it under the 8000-byte limit of JIT compilation
+	private static void collectSubConditions(String s1, String s2, AbstractCodeFragment statement1, AbstractCodeFragment statement2,
+			List<String> ternaryConditionals1, List<String> ternaryConditionals2, boolean ternaryConditions, boolean containLogicalOperator,
+			Pattern SPLIT_CONDITIONAL_PATTERN, Constants LANG1, Constants LANG2, List<String> subConditionsAsList1, List<String> subConditionsAsList2,
+			Map<String, List<LeafExpression>> subConditionMap1, Map<String, List<LeafExpression>> subConditionMap2) {
+		if(ternaryConditions && (!containLogicalOperator || statement1 instanceof AbstractExpression)) {
+			if((ternaryConditionals1.isEmpty() && ternaryConditionals2.size() > 0) || statement1.getTernaryOperatorExpressions().size() < statement2.getTernaryOperatorExpressions().size()) {
+				String conditional1 = prepareConditional(s1, LANG1);
+				if(statement1.getTernaryOperatorExpressions().size() > 0) {
+					List<LeafExpression> leafExpressions = statement1.findExpression(conditional1);
+					if(leafExpressions.size() > 0) {
+						subConditionMap1.put(conditional1, leafExpressions);
+						subConditionsAsList1.add(conditional1);
+					}
+				}
+				String[] subConditions1 = SPLIT_CONDITIONAL_PATTERN.split(conditional1);
+				for(String s : subConditions1) {
+					String trimmed = s.trim();
+					subConditionsAsList1.add(trimmed);
+					List<LeafExpression> leafExpressions = statement1.findExpression(trimmed);
+					if(leafExpressions.size() > 0) {
+						subConditionMap1.put(trimmed, leafExpressions);
+					}
+				}
+				if(statement1.getTernaryOperatorExpressions().size() > 0) {
+					for(TernaryOperatorExpression expr2 : statement2.getTernaryOperatorExpressions()) {
+						String conditional2 = prepareConditional(expr2.getString(), LANG2);
+						List<LeafExpression> leafExpressions = statement2.findExpression(conditional2);
+						if(leafExpressions.size() > 0) {
+							subConditionMap2.put(conditional2, leafExpressions);
+							subConditionsAsList2.add(conditional2);
+						}
+					}
+				}
+				for(String ternaryConditional : ternaryConditionals2) {
+					String conditional2 = prepareConditional(ternaryConditional, LANG2);
+					String[] subConditions2 = SPLIT_CONDITIONAL_PATTERN.split(conditional2);
+					for(String s : subConditions2) {
+						String trimmed = s.trim();
+						subConditionsAsList2.add(trimmed);
+						List<LeafExpression> leafExpressions = statement2.findExpression(trimmed);
+						LeafExpression expressionMatchingTernaryComponent = null;
+						int matchCount = 0;
+						for(LeafExpression l : leafExpressions) {
+							for(TernaryOperatorExpression ternary : statement2.getTernaryOperatorExpressions()) {
+								if(l.getLocationInfo().equals(ternary.getCondition().getLocationInfo())) {
+									expressionMatchingTernaryComponent = l;
+									matchCount++;
+								}
+								if(l.getLocationInfo().equals(ternary.getThenExpression().getLocationInfo())) {
+									expressionMatchingTernaryComponent = l;
+									matchCount++;
+								}
+								if(l.getLocationInfo().equals(ternary.getElseExpression().getLocationInfo())) {
+									expressionMatchingTernaryComponent = l;
+									matchCount++;
+								}
+							}
+						}
+						if(leafExpressions.size() > 0) {
+							if(matchCount == 1) {
+								subConditionMap2.put(trimmed, List.of(expressionMatchingTernaryComponent));
+							}
+							else {
+								subConditionMap2.put(trimmed, leafExpressions);
+							}
+						}
+					}
+				}
+			}
+			else if((ternaryConditionals2.isEmpty() && ternaryConditionals1.size() > 0) || statement1.getTernaryOperatorExpressions().size() > statement2.getTernaryOperatorExpressions().size()) {
+				if(statement2.getTernaryOperatorExpressions().size() > 0) {
+					for(TernaryOperatorExpression expr1 : statement1.getTernaryOperatorExpressions()) {
+						String conditional1 = prepareConditional(expr1.getString(), LANG1);
+						List<LeafExpression> leafExpressions = statement1.findExpression(conditional1);
+						if(leafExpressions.size() > 0) {
+							subConditionMap1.put(conditional1, leafExpressions);
+							subConditionsAsList1.add(conditional1);
+						}
+					}
+				}
+				for(String ternaryConditional : ternaryConditionals1) {
+					String conditional1 = prepareConditional(ternaryConditional, LANG1);
+					String[] subConditions1 = SPLIT_CONDITIONAL_PATTERN.split(conditional1);
+					for(String s : subConditions1) {
+						String trimmed = s.trim();
+						subConditionsAsList1.add(trimmed);
+						List<LeafExpression> leafExpressions = statement1.findExpression(trimmed);
+						LeafExpression expressionMatchingTernaryComponent = null;
+						int matchCount = 0;
+						for(LeafExpression l : leafExpressions) {
+							for(TernaryOperatorExpression ternary : statement1.getTernaryOperatorExpressions()) {
+								if(l.getLocationInfo().equals(ternary.getCondition().getLocationInfo())) {
+									expressionMatchingTernaryComponent = l;
+									matchCount++;
+								}
+								if(l.getLocationInfo().equals(ternary.getThenExpression().getLocationInfo())) {
+									expressionMatchingTernaryComponent = l;
+									matchCount++;
+								}
+								if(l.getLocationInfo().equals(ternary.getElseExpression().getLocationInfo())) {
+									expressionMatchingTernaryComponent = l;
+									matchCount++;
+								}
+							}
+						}
+						if(leafExpressions.size() > 0) {
+							if(matchCount == 1) {
+								subConditionMap1.put(trimmed, List.of(expressionMatchingTernaryComponent));
+							}
+							else {
+								subConditionMap1.put(trimmed, leafExpressions);
+							}
+						}
+					}
+				}
+				String conditional2 = prepareConditional(s2, LANG2);
+				if(statement2.getTernaryOperatorExpressions().size() > 0) {
+					List<LeafExpression> leafExpressions = statement2.findExpression(conditional2);
+					if(leafExpressions.size() > 0) {
+						subConditionMap2.put(conditional2, leafExpressions);
+						subConditionsAsList2.add(conditional2);
+					}
+				}
+				String[] subConditions2 = SPLIT_CONDITIONAL_PATTERN.split(conditional2);
+				for(String s : subConditions2) {
+					String trimmed = s.trim();
+					subConditionsAsList2.add(trimmed);
+					List<LeafExpression> leafExpressions = statement2.findExpression(trimmed);
+					if(leafExpressions.size() > 0) {
+						subConditionMap2.put(trimmed, leafExpressions);
+					}
+				}
+			}
+		}
+		else {
+			String conditional1 = prepareConditional(s1, LANG1);
+			String conditional2 = prepareConditional(s2, LANG2);
+			String[] subConditions1 = SPLIT_CONDITIONAL_PATTERN.split(conditional1);
+			String[] subConditions2 = SPLIT_CONDITIONAL_PATTERN.split(conditional2);
+			for(String s : subConditions1) {
+				String trimmed = s.trim();
+				subConditionsAsList1.add(trimmed);
+				List<LeafExpression> leafExpressions = statement1.findExpression(trimmed);
+				if(leafExpressions.size() > 0) {
+					subConditionMap1.put(trimmed, leafExpressions);
+				}
+			}
+			for(String s : subConditions2) {
+				String trimmed = s.trim();
+				subConditionsAsList2.add(trimmed);
+				List<LeafExpression> leafExpressions = statement2.findExpression(trimmed);
+				if(leafExpressions.size() > 0) {
+					subConditionMap2.put(trimmed, leafExpressions);
+				}
+			}
+		}
 	}
 
 	private static boolean identicalCompositeInTheOtherContainer(CompositeStatementObject innerNode1,

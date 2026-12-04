@@ -8,9 +8,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-import org.apache.commons.lang3.tuple.Pair;
 import org.refactoringminer.api.RefactoringMinerTimedOutException;
+import org.refactoringminer.util.PathFileUtils;
 
+import gr.uom.java.xmi.UMLAbstractClass;
 import gr.uom.java.xmi.UMLAnonymousClass;
 import gr.uom.java.xmi.UMLAttribute;
 import gr.uom.java.xmi.UMLInitializer;
@@ -20,7 +21,7 @@ import gr.uom.java.xmi.decomposition.UMLOperationBodyMapper;
 
 public class UMLAnonymousClassDiff extends UMLAbstractClassDiff {
 	private UMLAbstractClassDiff classDiff;
-	
+
 	public UMLAnonymousClassDiff(UMLAnonymousClass anonymousClass1, UMLAnonymousClass anonymousClass2, UMLAbstractClassDiff classDiff, UMLModelDiff modelDiff) throws RefactoringMinerTimedOutException {
 		super(anonymousClass1, anonymousClass2, modelDiff);
 		this.classDiff = classDiff;
@@ -131,13 +132,29 @@ public class UMLAnonymousClassDiff extends UMLAbstractClassDiff {
     	}
 	}
 
+	//the equal attribute not paired yet, since an object literal can have the same name more than once, i.e., actions and ...actions in { store, actions, ...actions, ...state }
+	private static UMLAttribute unpairedEqualAttribute(UMLAttribute attribute, UMLAbstractClass candidates, Map<UMLAttribute, UMLAttribute> paired) {
+		UMLAttribute matchingAttribute = candidates.containsAttribute(attribute);
+		if(matchingAttribute == null || !paired.containsKey(matchingAttribute)) {
+			return matchingAttribute;
+		}
+		for(UMLAttribute candidate : candidates.getAttributes()) {
+			if(candidate.equals(attribute) && !paired.containsKey(candidate)) {
+				return candidate;
+			}
+		}
+		return null;
+	}
+
 	protected void processAttributes() throws RefactoringMinerTimedOutException {
 		//the pairs of the attributes matched from the original to the next class, whose diffs are not created again from the next to the original class
 		Map<UMLAttribute, UMLAttribute> matchedAttributes = new IdentityHashMap<>();
+		Map<UMLAttribute, UMLAttribute> matchedNextAttributes = new IdentityHashMap<>();
 		for(UMLAttribute attribute : originalClass.getAttributes()) {
-			UMLAttribute matchingAttribute = nextClass.containsAttribute(attribute);
+			UMLAttribute matchingAttribute = unpairedEqualAttribute(attribute, nextClass, matchedNextAttributes);
     		if(matchingAttribute != null) {
     			matchedAttributes.put(attribute, matchingAttribute);
+    			matchedNextAttributes.put(matchingAttribute, attribute);
     			UMLAttributeDiff attributeDiff = classDiff != null ?
     					new UMLAttributeDiff(attribute, matchingAttribute, classDiff, modelDiff) :
     					new UMLAttributeDiff(attribute, matchingAttribute, operationBodyMapperList);
@@ -159,10 +176,10 @@ public class UMLAnonymousClassDiff extends UMLAbstractClassDiff {
     		}
     	}
     	for(UMLAttribute attribute : nextClass.getAttributes()) {
-    		UMLAttribute matchingAttribute = originalClass.containsAttribute(attribute);
+    		if(matchedNextAttributes.containsKey(attribute))
+    			continue;
+    		UMLAttribute matchingAttribute = unpairedEqualAttribute(attribute, originalClass, matchedAttributes);
     		if(matchingAttribute != null) {
-    			if(matchedAttributes.get(matchingAttribute) == attribute)
-    				continue;
     			UMLAttributeDiff attributeDiff = classDiff != null ?
     					new UMLAttributeDiff(matchingAttribute, attribute, classDiff, modelDiff) :
     					new UMLAttributeDiff(matchingAttribute, attribute, operationBodyMapperList);
@@ -189,7 +206,7 @@ public class UMLAnonymousClassDiff extends UMLAbstractClassDiff {
 	protected void createBodyMappers() throws RefactoringMinerTimedOutException {
 		for(UMLOperation operation1 : originalClass.getOperations()) {
 			for(UMLOperation operation2 : nextClass.getOperations()) {
-				if(operation1.equals(operation2) || operation1.equalSignature(operation2)) {	
+				if(operation1.equals(operation2) || operation1.equalSignature(operation2)) {
 					UMLOperationBodyMapper mapper = new UMLOperationBodyMapper(operation1, operation2, classDiff);
 					int mappings = mapper.mappingsWithoutBlocks();
 					boolean emptyBodiesWithIdenticalComments = operation1.emptyBodiesWithIdenticalComments(operation2);
@@ -210,9 +227,33 @@ public class UMLAnonymousClassDiff extends UMLAbstractClassDiff {
 							addedOperations.remove(operation2);
 						}
 					}
+					else if(!isPartOfMethodExtracted(operation1, operation2) && uniqueObjectLiteralMembers(operation1, operation2)) {
+						//the members of the JavaScript and TypeScript object literals are identified by their keys, like the attributes,
+						//so the members with the same signature are matched even when their bodies have nothing in common, i.e., value: () => A -> value: () => _class
+						addOperationBodyMapper(mapper);
+						removedOperations.remove(operation1);
+						addedOperations.remove(operation2);
+					}
 				}
 			}
 		}
+	}
+
+	private boolean uniqueObjectLiteralMembers(UMLOperation operation1, UMLOperation operation2) {
+		if(!PathFileUtils.isTypeScriptFile(originalClass.getSourceFile()) || !PathFileUtils.isTypeScriptFile(nextClass.getSourceFile()) || !operation1.equalSignature(operation2)) {
+			return false;
+		}
+		int sameName1 = 0;
+		for(UMLOperation operation : originalClass.getOperations()) {
+			if(operation.getName().equals(operation1.getName()))
+				sameName1++;
+		}
+		int sameName2 = 0;
+		for(UMLOperation operation : nextClass.getOperations()) {
+			if(operation.getName().equals(operation2.getName()))
+				sameName2++;
+		}
+		return sameName1 == 1 && sameName2 == 1;
 	}
 
 	private void checkForOperationSignatureChanges() throws RefactoringMinerTimedOutException {
@@ -228,7 +269,7 @@ public class UMLAnonymousClassDiff extends UMLAbstractClassDiff {
 							if(!operation1.getName().equals(operation2.getName()) && mappings == 1) {
 								for(AbstractCodeMapping mapping : mapper.getMappings()) {
 									String statement = mapping.getFragment1().getString();
-									if(statement.equals(LANG1.RETURN_TRUE) || statement.equals(LANG1.RETURN_FALSE) || 
+									if(statement.equals(LANG1.RETURN_TRUE) || statement.equals(LANG1.RETURN_FALSE) ||
 											statement.equals(LANG1.RETURN_THIS) || statement.equals(LANG1.RETURN_NULL) || statement.equals(LANG1.RETURN_STATEMENT)) {
 										mappings--;
 									}

@@ -27,8 +27,8 @@ Both tools are mature and actively maintained, and each is clearly better at som
 - **It never fails and its markup is lossless.** With `--src-encoding=UTF-8` on extraction, all 779 corpus files (the 10 non-UTF-8 files included) round-trip byte for byte. It has no notion of a parse error: it always produces markup. (Caveat: 1.2.0's *default* extraction rewrites non-ASCII characters; see section 6.)
 - **It marks up every preprocessor branch.** Function variants in sibling `#if`/`#else` branches all get full markup with bodies. CDT parses one configuration. RefactoringMiner recovers the other branches with an extra re-parse (`CppConditionalBodies`, issue #1218).
 - **Its heuristics often guess right without headers.** It reads `std::make_unique<Foo>(x)`, `std::vector<Item> v = ...` and `ns::convert<int>(value);` correctly without any declarations. Raw CDT gets the first two wrong. RefactoringMiner's CDT pipeline fixes them, at a cost of about 5× the raw parse time, but `ns::convert<int>(value);` stays a declaration.
-- **It handles several odd macro positions that CDT turns into problem nodes.** Examples are `if UNLIKELY (x)`, `"%09" PRId64`, `class EXPORT_MACRO Name {`, and `Q_OBJECT`. RefactoringMiner's pipeline now handles the first three, as well as bitcoin's `EXCLUSIVE_LOCKS_REQUIRED(...)` and the declaration in `ASSIGN_OR_RETURN(auto x, e)` (✅ fixed on 2026-11-22; see sections 5, 6 and 11).
-- **It covers more modern C++ syntax.** It handles `operator<=>`, designated initializers in declarations, and `using enum`, all of which are CDT problem nodes. Both parsers have other C++20 gaps.
+- **It handles several odd macro positions that CDT turns into problem nodes.** Examples are `if UNLIKELY (x)`, `"%09" PRId64`, `class EXPORT_MACRO Name {`, and `Q_OBJECT`. RefactoringMiner's pipeline now handles all four (`Q_OBJECT` through a Qt stub, 2026-11-24), as well as bitcoin's `EXCLUSIVE_LOCKS_REQUIRED(...)` and the declaration in `ASSIGN_OR_RETURN(auto x, e)` (✅ fixed on 2026-11-22; see sections 5, 6 and 11).
+- **It covers more modern C++ syntax.** It handles `operator<=>`, designated initializers in declarations, and `using enum`, all of which are problem nodes in raw CDT. RefactoringMiner now handles the first two itself (section 5, S6), so `using enum` remains a gap. Both parsers have other C++20 gaps.
 
 **Where CDT is better:**
 
@@ -211,12 +211,12 @@ TEST(CatalogTest, Drops) { EXPECT_EQ(Drop("a"), 1); }
 | Construct | srcML | Raw CDT | RM pipeline |
 |---|---|---|---|
 | `class DUCKDB_API Catalog {` | ✅ `<macro>` in class head | ❌ whole class is a problem | ✅ class (macro before or after the class name defined as empty, **fixed in 796d59f41, 2026-11-22**; was ❌ problem*) |
-| `Q_OBJECT` | ✅ `<macro>` | ❌ (same problem) | ❌ problem* (the members after it are kept) |
+| `Q_OBJECT` | ✅ `<macro>` | ❌ (same problem) | ✅ class (Qt stub for the files using Qt: `Q_OBJECT`, `Q_PROPERTY(...)` and the other class-body macros defined as empty, `signals` as `public`, `slots` and `emit` as empty, **fixed on 2026-11-24**; was ❌ problem*) |
 | `DUCKDB_API virtual void Drop(...)` | ✅ (macro absorbed into the type) | ❌ | ✅ (unknown-declaration-macro re-parse) |
 | `int stats_ ABSL_GUARDED_BY(mu_);` | ❌ function `ABSL_GUARDED_BY` with parameter `mu_` | ❌ | ✅ attribute (absl stub) |
 | `TF_RET_CHECK(c) << "msg";` | ✅ call `<<` literal | ✅ | ✅ |
 | `ASSIGN_OR_RETURN(auto plan, Plan(ctx));` | ✅ call with arguments `auto plan`, `Plan(ctx)` | ❌ problem | ✅ one call statement in the model with the declaration `plan` of its first argument, like the AST diff tree, which re-parses it as the macro name plus an argument list whose first argument is a declaration (**fixed in 4968cb41d, 2026-11-22**; was ❌ problem in the model, without the declaration) |
-| `FOR_EACH_CHILD(child, plan) { ... }` | ✅ `<macro>` + block | ❌ call + problem `)` + block | ❌ same |
+| `FOR_EACH_CHILD(child, plan) { ... }` | ✅ `<macro>` + block | ❌ call + problem `)` + block | ✅ call statement + block, the same as srcML (rechecked on 2026-11-24; was listed as ❌ same). The block, or the single statement of the form without braces, is not the body of the macro: it stays the next statement. In the corpus the shape occurs only in Linux code (`list_for_each_entry`, `for_each_vma`, `for_each_cpu`, …, 22 uses) |
 | `TEST(Suite, Name) { ... }` | ❌ `<macro>` followed by a detached block (no function) | ❌ problem | ✅ function `Suite_Name_Test::TestBody` with `@Test` (gtest stub, when the file includes gtest) |
 | `void f() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {...}`, `[&]() EXCLUSIVE_LOCKS_REQUIRED(cs) {...}` | ✅ function / lambda | ❌ problem | ✅ thread safety stub (**fixed in 1d5ab0ca6, 2026-11-22**; was ❌ problem) |
 | `snprintf(t, 11, "%09" PRId64, ns);` | ✅ call with a string concatenation | ❌ problem | ✅ call with one string literal (`<inttypes.h>` macros in the std stub, **fixed in 2726d05d2, 2026-11-22**; was ❌ problem) |
@@ -225,7 +225,7 @@ TEST(CatalogTest, Drops) { EXPECT_EQ(Drop("a"), 1); }
 
 The last three rows are corpus constructs (bitcoin, llama.cpp, Hyprland; see section 6), not lines of the snippet above.
 
-\* No corpus file contains a class-head export macro before the class name or `Q_OBJECT`. The corpus does contain the same gap with the macro after the class name: flatbuffers' `class Builder FLATBUFFERS_FINAL_CLASS {` and `class Verifier FLATBUFFERS_FINAL_CLASS {` in `flexbuffers.h`, which hid 133 member functions per version. Both shapes are ✅ fixed in 796d59f41 (2026-11-22). `Q_OBJECT` remains open.
+\* No corpus file contains a class-head export macro before the class name or `Q_OBJECT`. The corpus does contain the same gap with the macro after the class name: flatbuffers' `class Builder FLATBUFFERS_FINAL_CLASS {` and `class Verifier FLATBUFFERS_FINAL_CLASS {` in `flexbuffers.h`, which hid 133 member functions per version. Both shapes are ✅ fixed in 796d59f41 (2026-11-22). `Q_OBJECT` is ✅ fixed by the Qt stub (2026-11-24), validated with a unit test since the corpus has no Qt code.
 
 srcML's only configuration hook for macros is `srcml_archive_register_macro(token, type)`. It assigns one of six token categories (`src:macro`, `src:name`, `src:type`, `src:specifier`, `src:label`, `src:case`). In 1.2.0 it is not in the public header and not exposed on the command line. We called it through the exported symbol and saw **no change** in the markup; we did not root-cause whether that was our usage or a defect. Even when it works, it is a token category, not an expansion, so it can't make `TEST(...)` a function or `ASSIGN_OR_RETURN(auto x, e)` a declaration. CDT expands real definitions, which is what the stubs exploit.
 
@@ -271,23 +271,67 @@ int g(int x) {
 
 ### S6. Modern C++ (C++20/23)
 
-| Construct | CDT (raw = RM) | srcML |
-|---|---|---|
-| `import std;` | ❌ variable declaration | ❌ declaration |
-| `concept C = requires(T a) {...};` | ❌ problem | ⚠️ declaration of type `concept`, `requires(...)` as `<macro>` |
-| `template <Hashable T>` | ✅ parsed (as a typed non-type parameter) | ✅ |
-| `auto operator<=>(const P&) const = default;` | ❌ problem | ✅ |
-| `co_await sleep(1);` | ❌ declaration | ❌ declaration of type `co_await` |
-| `co_return 42;` | ❌ split + problem | ⚠️ expression starting with name `co_return` |
-| `auto [k, v] = *m.begin();` | ✅ structured binding | ❌ expression with an index `[k, v]` |
-| `if constexpr (...)` | ✅ | ✅ |
-| `[](auto... xs) { return (xs + ...); }` | ✅ | ❌ lambda parameters lost, body as argument list |
-| `[]<typename U>(U u) { return u; }` | ❌ problem | ❌ flat tokens + empty statement |
-| `P p{.x = 1, .y = 2};` | ❌ problem (RM patches designators only in `return {...}`) | ✅ |
-| `m \| std::views::keys \| std::views::take(3)` | ✅ | ✅ |
-| `using enum Color;` | ❌ problem | ✅ |
+| Construct | srcML | Raw CDT | RM pipeline |
+|---|---|---|---|
+| `import std;` | ❌ declaration | ❌ variable declaration | ❌ attribute `std` of type `import` |
+| `concept C = requires(T a) {...};` | ⚠️ declaration of type `concept`, `requires(...)` as `<macro>` | ❌ problem | ✅ attribute of type `concept`, `concept_definition` with a `requires_expression` (only simple requirements; see below) |
+| `template <Hashable T>` | ✅ | ✅ parsed (as a typed non-type parameter) | ✅ |
+| `auto operator<=>(const P&) const = default;` | ✅ | ❌ problem | ✅ operation `operator <=>` |
+| `co_await sleep(1);` | ❌ declaration of type `co_await` | ❌ declaration | ❌ declaration of type `co_await` |
+| `co_return 42;` | ⚠️ expression starting with name `co_return` | ❌ split + problem | ❌ split into the statements `co_return` and `42;` |
+| `auto [k, v] = *m.begin();` | ❌ expression with an index `[k, v]` | ✅ structured binding | ✅ `structured_binding_declarator` |
+| `if constexpr (...)` | ✅ | ✅ | ✅ |
+| `[](auto... xs) { return (xs + ...); }` | ❌ lambda parameters lost, body as argument list | ✅ | ⚠️ parsed, but the fold is a generic `FoldExpression` node |
+| `[]<typename U>(U u) { return u; }` | ❌ flat tokens + empty statement | ❌ problem | ❌ `ERROR` node (the model keeps the statement text) |
+| `P p{.x = 1, .y = 2};` | ✅ | ❌ problem | ✅ one declaration with an `initializer_list` |
+| `m \| std::views::keys \| std::views::take(3)` | ✅ | ✅ | ✅ |
+| `using enum Color;` | ✅ | ❌ problem | ❌ `ERROR` node (the model keeps the statement text) |
+| **Correct** | **6/13** | **5/13** | **7/13** |
 
-**Verdict: srcML slightly ahead, both incomplete.** CDT fails loudly (problem nodes, which RefactoringMiner's tree generator then re-parses as fragments: 4 error nodes remain in this file's tree). srcML fails silently with wrong shapes.
+The RM pipeline column is from the full pipeline (model, refactoring detection and AST diff) on 2026-11-25, with a before/after pair per construct in which the enclosing function is renamed and a value changes. The rename was detected in all of them, so the column describes the model and the AST diff tree. The concept, `operator<=>` and `P p{...}` rows were fixed that day; the next subsection describes how.
+
+**Verdict: RM pipeline now slightly ahead, all three incomplete.** Raw CDT fails loudly (problem nodes), and part of its C++20 support is switched off unless feature-test macros are defined, which RefactoringMiner now does. srcML fails silently with wrong shapes. RefactoringMiner's remaining gaps are modules, coroutines, template lambdas and `using enum`.
+
+#### C++20 support in RefactoringMiner's full pipeline (issue #1131)
+
+The table above is about the parsers. Issue #1131 asks whether RefactoringMiner as a whole supports C++20, so ten constructs were run through the full pipeline: the C++ model (`createModelForASTDiff`), refactoring detection, and the AST diff (`diffAtFileContents`). Each case is a before/after pair of one `.cpp` file in which the enclosing function (or field) is renamed and one value inside the construct changes. The check covers whether the model keeps the construct as one statement or member, whether the rename is detected, and whether the AST diff tree has the right shape with no `ERROR` nodes and no unmapped leaves.
+
+The first run (HEAD 5053952e1) is the "before" column. The fixes described below were then made, and the "after" column is the same run with them.
+
+| Construct | Before: model / AST diff tree | After: model / AST diff tree |
+|---|---|---|
+| `return {.keycode = std::stoi(key)};` (the issue's example) | ✅ one statement / ✅ `initializer_pair` / `field_designator` | ✅ / ✅ |
+| `P p = {.x = 1, .y = 2};` | ✅ / ✅ | ✅ / ✅ |
+| `auto p = P{.x = 1, .y = 2};` | ✅ / ✅ | ✅ / ✅ |
+| `use({.x = 1, .y = 2});` | ✅ / ✅ | ✅ / ✅ |
+| `p = {.x = 1, .y = 2};` (assignment) | ✅ / ✅ `assignment_expression` with an `initializer_list` | ✅ / ✅ |
+| `P p = {.x = 1, .y = 2};` (member default) | ✅ attribute with initializer / ✅ | ✅ / ✅ |
+| `P p{.x = 1, .y = 2};` | ❌ split into the statements `P` and `p{.x = 1, .y = 2};` / ❌ `expression_statement(P)` and a `compound_literal_expression` of type `p` | ✅ one statement / ✅ `declaration` with an `init_declarator` and an `initializer_list` |
+| `concept HasX = requires(T t) { t.x; };` | ⚠️ the concept is missing / ❌ `ERROR` node covering the concept | ✅ attribute `HasX` of type `concept` with the constraint as initializer / ✅ `concept_definition` with a `requires_expression` |
+| `auto operator<=>(const P&) const = default;` | ❌ the operator is missing from the class / ❌ `ERROR` node | ✅ operation `operator <=>` / ✅ `operator_name` and `default_method_clause` |
+| `co_await g(1);` | ⚠️ the statement text is kept / ❌ a `declaration` of type `co_await` with declarator `g(1)` | unchanged |
+
+The rename was detected in every case, both before and after. In these small functions the remaining statements were enough to match the bodies, so the broken constructs only showed up in the model and the tree. After the fixes, the only unmapped leaves in these cases are the values the after versions add.
+
+**What was fixed (2026-11-25).**
+
+- **CDT's own C++20 support is switched on.** The bundled CDT parses concepts, requires-expressions and requires clauses only when the macro `__cpp_concepts` is defined, and lexes `<=>` only when `__cpp_impl_three_way_comparison` is defined. A compiler in C++20 mode predefines these feature-test macros, but RefactoringMiner gave CDT no such macros. `CppLanguage` now adds both through its scanner configuration, which covers every C++ parse, including the fragments parsed again by `CppTreeGenerator`. CDT's third such macro, `__cpp_char8_t`, is left off: `const char8_t*` already parses as a named type without it, and it breaks `typedef unsigned char char8_t;` in older code.
+- **CDT's concept support is completed where it was wrong.** CDT reads `template<typename T> requires C<T> int f();` as the expression `C < T > int(...)` and fails. It also allows only primary expressions in a concept, so it rejects `concept C = sizeof(T) > 1;`. `CppLanguage` parses a requires clause as the standard defines it, a conjunction or disjunction of primary expressions, and a concept's constraint as a full expression. CDT also drops a leading requires clause from its AST, so `CppTreeGenerator` parses it again as the trailing requires clause of a function.
+- **Designators in braced initializers.** `P p{.x = 1};` now allows designators, like `return {...}` did since 2da462a0f. Designators are allowed only when the brace is directly followed by `.`. In C++20 the clauses of a list are either all designated or none, and only field designators exist, whereas CDT's designator mode also accepts GNU array designators, `[i] = v`. Without that restriction, CDT read the lambda in `Config c{0, [a](int x) { ... }};` (tensorflow's `gpu_compiler.cc`) as a designator and failed.
+- **Model.** A concept is an attribute of type `concept` whose initializer is its constraint, located from its `concept` keyword, which CDT leaves out of the concept node. So renamed concepts and changed constraints are diffed like variables.
+- **AST diff.** The tree has `concept_definition`, `requires_expression` with `requirement_seq` and `simple_requirement`, and `requires_clause` after the template parameters or after a function's parameters. A type parameter constrained by a concept with arguments, `template<std::convertible_to<int> T>`, is a `parameter_declaration` with the concept as its type, like the unqualified `template<C T>` already was. The method matcher maps paired requires clauses, and the field matcher maps a concept's template keyword and parameters.
+
+The parsing cost is negligible: parsing all 765 C++ corpus files took 6.52 s per pass before and 6.59 s after, which is within noise. The corpus has no concepts, `<=>` or coroutines. The only parse change is two Hyprland `WindowRule.cpp` files, each with one problem node fewer, where `SBorderColorRule result{.…};` is now one declaration. That changed one expected file of `CppDiffTest`.
+
+**Still open:**
+
+- type, compound and nested requirements in a requires-expression, i.e., `typename T::type;`, `{ t.f() } -> std::same_as<int>;` and `requires sizeof(T) > 1;`. CDT parses the requirements as statements, so these remain `ERROR` nodes inside the `requirement_seq`, while the rest of the concept is parsed.
+- abbreviated function templates with a constrained `auto`, `int k(C auto t)`
+- coroutine keywords (`co_await`, and `co_return`, which is split into two statements), which this CDT has no tokens for
+- modules (`import std;`), template lambdas (`[]<typename U>(U u) {...}`) and `using enum`, per the table above
+- fold expressions, which parse but are generic `FoldExpression` nodes in the AST diff tree
+- the initializer text of a member default keeps its `=`, so the attribute prints as `p = = {.x = 1, .y = 2}`
+- `requires` and `concept` used as plain identifiers in pre-C++20 code are now problem nodes, which is what C++20 itself does; the corpus has none
 
 ### S7. C and GNU extensions (`.c` file)
 
@@ -324,7 +368,29 @@ int g(int *p) {
 | madler/zlib e9d5486e66 (K&R → ANSI, 24 files) | 49.3k/54.1k unmapped nodes; e.g., 0/16 bodies in `deflate.c` | 31.5k/29.2k unmapped nodes; 16/16 bodies |
 | torvalds/linux de0d3dc0e8 (`atari_pamsnet.c`, 11 K&R → ANSI) | 10/22 bodies; 1,371/1,783 unmapped nodes | 22/22 bodies; 101/53 unmapped nodes; Remove Parameter `fp` (an undeclared, implicit-`int` K&R parameter) |
 
-The Linux commit is a `CppDiffTest` case. It was found by scanning v2.6.12, where only 11 files still had K&R definitions; the kernel commits titled "old-style function definition" change `f()` to `f(void)`. Still open, and not K&R: a macro between the return type and the name (zlib's `int ZEXPORT deflate(...)`) is a problem in both versions, and `public` defined as empty (`less.h`) is a C++ keyword, which the re-parse with unknown declaration macros does not define.
+The Linux commit is a `CppDiffTest` case. It was found by scanning v2.6.12, where only 11 files still had K&R definitions; the kernel commits titled "old-style function definition" change `f()` to `f(void)`. Two problems of the same commits that are not K&R are ✅ **fixed (2026-11-26)**:
+- A macro between the return type and the name of a function, i.e., zlib's `int ZEXPORT deflate(...) {...}` or `const z_crc_t FAR * ZEXPORT get_crc_table(void) {...}`, made the definition a problem. For a problem declaration shaped like a function head, the re-parse with unknown declaration macros now defines as empty the macro names (written in capitals) between the return type and the name. The return type is the first word that is not a keyword, unless keywords are the return type, i.e., `ZEXPORT` in `unsigned long ZEXPORT crc32(...)`. In the AST diff tree the macro is an `identifier` child of the `function_definition`, as in tree-sitter-c.
+- `public` defined as empty in `less.h`, i.e., `public int in_mca() {...}`, is a C++ keyword, so the re-parse with unknown declaration macros skipped it, and the keyword re-parse defined it as a name. In `.c` and `.h` files, an access keyword (`public`, `private`, `protected`) at the start of a line and followed by a name, which is in a problem, is now defined as empty instead of as a name. Like the other macros expanded to nothing before a declaration, it is an `identifier` child of the declaration in the AST diff tree.
+
+| Commit | Before | After |
+|---|---|---|
+| madler/zlib e9d5486e66 | 104/106 bodies; 31.5k/29.2k unmapped nodes; e.g., 16/16 bodies in `deflate.c` | 170/172 bodies; 19.7k/17.4k unmapped nodes; 30/30 bodies in `deflate.c` |
+| gwsw/less 8a6b818555 | 13/15 bodies; 34/134 of 6,527/6,632 nodes unmapped | 19/21 bodies; 34/134 of 7,840/7,945 nodes unmapped (all the recovered definitions are mapped); the same 3 refactorings |
+
+**Follow-up (2026-11-28): the macros of old C code found by generic rules, without a zlib stub.** ✅ **Done in 8b11b1baae**, with zlib e9d5486e and less 8a6b8185 added to `CppDiffTest`. The macros of these projects come from their own headers (`zconf.h`, `less.h`), which a stub would have to copy, so the re-parse with unknown declaration macros now recognizes their shapes instead:
+- **Prototype macros.** `#define OF(args) args` in the file, or a name followed by `((` in a problem declaration, i.e., `ZEXTERN int ZEXPORT deflate OF((z_streamp strm, int flush));`, is a prototype macro. Its calls are blanked in the parsed text (offsets kept) rather than expanded, because CDT locates the parameters of an expanded call at the whole call. In the AST diff tree, the macro name and its parentheses are leaves around the parameters, so a prototype written with `OF((...))` maps to the ANSI definition that replaced it.
+- **Macros in declarations.** `FAR` in `unsigned char FAR *p` and `struct X FAR *p`, `z_const` at the start of a declaration statement, `local` before `uLong f(...)` (a single unknown name followed by a name that is not a macro), `ZEXTERN` (a capitalized word in the type position followed by a type and a name), and `constant` in less's `extern void constant *ml_search;` (any word after a type made only of keywords) are defined as empty. Names declared by `typedef` in the file are never treated as macros. The search repeats on each re-parse, because some macros, i.e., `FAR` inside bodies, only surface once the macro before a definition is defined; the K&R step runs it on its own re-parse too.
+- **Taken branches that cannot be parsed.** A `#if` branch without nested directives whose problem runs past the end of the branch, i.e., the first half of an `if (` condition completed after `#endif`, is parsed as not taken, like srcML's single-text reading of all branches.
+- **The AST diff tree.** Two plain names in a row start a declaration, not a call; prototypes map to the declarator of the function definition that replaces them; directives with several equal candidates are paired only within the same function and with their mutually most similar sibling; identical statements of branches that are not taken, between two mapped directives, are matched (`return Z_STREAM_ERROR;` in `if (x) #ifdef Z_SOLO ... #else ... #endif`).
+
+Further fixes found while reviewing the zlib diff file by file: identical subtrees whose only mapped nodes are comments mapped to each other are matched (34d8a877ee; also 70 mappings in two tensorflow cases, such as `GetBuffer(copy, /*index=*/{})`); a block-shaped macro call ending an `if` or loop, i.e., `if (bflush) FLUSH_BLOCK(s, 0);`, is the call with its semicolon, which CDT otherwise parses as an empty statement after the `if` (e06d92bf16); and the declarators of a `typedef` that are not plain names, i.e., `*gzFile` in `typedef struct gzFile_s {...} *gzFile;`, are mapped (4d69ab500c).
+
+| Commit | After the K&R fixes (2026-11-26) | After the macro rules (2026-11-28) |
+|---|---|---|
+| madler/zlib e9d5486e66 | 19.7k/17.4k unmapped nodes | 3,308/231 unmapped nodes; 209/209 function bodies; `inffast.c` 5/0 (was two-thirds of the file); `zlib.h` declares 100 functions in the model (was 0) |
+| gwsw/less 8a6b818555 | 34/134 unmapped nodes | 34/134 unmapped nodes; `ml_search` is a `void *` attribute; the same 3 refactorings |
+
+The unmapped nodes left in zlib are mostly code that the commit removed (the `OF` prototypes of `test/example.c`, `test/minigzip.c` and `trees.c`), the `OF` name and parentheses of the prototypes in `zlib.h`, which have no counterpart in the ANSI declarations, and a few nodes per K&R definition head, i.e., `send_all_trees(s, lcodes, dcodes, blcodes)`. A function pointer parameter or variable, i.e., `void (*init)(void)`, is typed in the model by its return type, its pointer and its parameter types, `void (*)(void)` (**fixed 2026-11-29**; it was typed `void`), which also reports changed function pointer types, i.e., `int (*handler)()` -> `int (*handler)(const char *)` in openpbs f2c5f686. A function pointer member or global variable is still an operation, whose return type is the return type of the function it points to.
 
 ### S8. Error recovery
 
@@ -540,7 +606,7 @@ The last row is a switching cost, not a technical merit, and it is listed separa
 - **Span-based alignment** classifies boundary differences as one-sided items. We bucketed them explicitly ("same start or end") instead of counting them as errors, but some residual buckets ("other") were classified from samples rather than exhaustively.
 - **Sampling:** the 400-case sample of declaration/expression disagreements comes from the order of the alignment output, not a random draw. The 2,440 count of the `auto &` pattern is an independent regex count over the files.
 - **srcML macro registration** was tested only through the unexported library symbol. Correct usage might change the outcome for some macro categories, though not for the cases that need expansion.
-- **CDT version:** this is the Joern-repackaged CDT 9.3.200 core RefactoringMiner already uses. Newer CDT releases may cover more C++20, and newer srcML may fix the `auto &` misparse.
+- **CDT version:** this is the Joern-repackaged CDT 9.3.200 core RefactoringMiner already uses. Newer CDT releases may cover more C++20, and newer srcML may fix the `auto &` misparse. Part of this CDT's C++20 support is switched off unless feature-test macros are defined (section 5, S6), so the raw-CDT results depend on the macros a caller defines.
 - **Performance** was measured on one machine (Apple Silicon). Relative results are what matter.
 
 ## 11. Conclusion
@@ -554,7 +620,7 @@ For a tool whose output is a **fine-grained AST diff and refactoring detection**
 
 srcML is excellent at what it was designed for: lightweight, robust, language-uniform markup that keeps the source text losslessly and supports querying and transforming source text at scale, including incomplete code and all preprocessor branches. Those strengths point to ideas RefactoringMiner can **borrow** without changing parsers:
 
-- **Statement-level macro heuristics** for CDT problem shapes srcML handles: `if MACRO (cond)` (✅ **done in cbde48111, 2026-11-22**), string-literal macro concatenation (`"%" PRId64`, ✅ **done in 2726d05d2, 2026-11-22**; unknown string macros such as `PARSE_A " and " PARSE_B`, ✅ **done in 847949197, 2026-11-22**), class-head export macros (✅ **done in 796d59f41, 2026-11-22**), `Q_OBJECT`-style member macros, and `ASSIGN_OR_RETURN(<declaration>, expr)` in the model, not only in the tree (✅ **done in 4968cb41d, 2026-11-22**).
+- **Statement-level macro heuristics** for CDT problem shapes srcML handles: `if MACRO (cond)` (✅ **done in cbde48111, 2026-11-22**), string-literal macro concatenation (`"%" PRId64`, ✅ **done in 2726d05d2, 2026-11-22**; unknown string macros such as `PARSE_A " and " PARSE_B`, ✅ **done in 847949197, 2026-11-22**), class-head export macros (✅ **done in 796d59f41, 2026-11-22**), `Q_OBJECT`-style member macros (✅ **done with a Qt stub, 2026-11-24**), and `ASSIGN_OR_RETURN(<declaration>, expr)` in the model, not only in the tree (✅ **done in 4968cb41d, 2026-11-22**).
 - **Misread calls** that CDT takes for declarations (`Printer::Print(ToString());`, `AssertLockHeld(cs_main);`), ✅ **done in 4fa252151, 2026-11-22**.
 - **The C parser for `.c` files** (`GCCLanguage`) instead of the C++ parser (K&R definitions, `new` as an identifier). Prototyped on 2026-11-22 and not adopted (see S7): the corpus has no K&R definitions; K&R definitions are ✅ **supported since 2026-11-23** with the C parser locating only their declaration lists (see S7), and the Linux problems came from kernel macros, now stubbed (✅ **done in 941db409a, 2026-11-22**). `new` as an identifier: ✅ **fixed in 555a97b0d (2026-11-22)** with a keyword re-parse instead of the C parser.
 - **Stubs for common attribute macros** that still cause CDT problems, e.g., bitcoin's `EXCLUSIVE_LOCKS_REQUIRED` (✅ **done in 1d5ab0ca6, 2026-11-22**).

@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -22,7 +23,9 @@ public class ReplacementUtil {
 	private static final Pattern DOUBLE_QUOTES = Pattern.compile("\"([^\"]*)\"|(\\S+)");
 	//the same replacements are performed repeatedly, e.g., when the same pair of statements is compared by different mappers
 	private static final int MAX_CACHE_SIZE = 100000;
-	private static final Map<ReplacementKey, String> REPLACEMENT_CACHE = new ConcurrentHashMap<>();
+	//a full cache is replaced, not cleared, since clearing visits every bin of the table, i.e., a quarter of the time of OpenTripPlanner 2206c054 (Issue #622),
+	//where the replacements of builder call chains are almost all distinct and fill the cache again and again
+	private static volatile Map<ReplacementKey, String> REPLACEMENT_CACHE = new ConcurrentHashMap<>();
 	//the language ordinals are used, because Enum.hashCode() is an identity hash code and computing it shifts the identity hash codes of other objects
 	private record ReplacementKey(String completeString1, String completeString2, String subString1, String subString2, int language1, int language2) {}
 
@@ -68,9 +71,11 @@ public class ReplacementUtil {
 		return count;
 	}
 
+	//completeString contains subString followed by one of the special characters
 	public static boolean contains(String completeString, String subString) {
-		for(String character : SPECIAL_CHARACTERS) {
-			if(completeString.contains(subString + character)) {
+		int end = completeString.length() - 1;
+		for(int index = completeString.indexOf(subString); index != -1 && index + subString.length() <= end; index = completeString.indexOf(subString, index + 1)) {
+			if(SPECIAL_CHARACTER_SET.indexOf(completeString.charAt(index + subString.length())) != -1) {
 				return true;
 			}
 		}
@@ -246,38 +251,61 @@ public class ReplacementUtil {
 		return false;
 	}
 
-	//equivalent to s.contains(prefix + subString) without creating the concatenated string
-	private static boolean containsPrecededBy(String s, String prefix, String subString) {
-		int index = s.indexOf(subString, prefix.length());
-		while(index != -1) {
-			if(s.startsWith(prefix, index - prefix.length())) {
-				return true;
-			}
-			if(index == s.length()) {
-				return false;
+	//the characters following the occurrences of the substring, i.e., the characters c for which containsFollowedBy(s, subString, c) holds,
+	//found in one scan instead of one scan per special character
+	private static BitSet followingCharacters(String s, String subString) {
+		BitSet characters = new BitSet();
+		int index = s.indexOf(subString);
+		while(index != -1 && index != s.length()) {
+			int next = index + subString.length();
+			if(next < s.length()) {
+				characters.set(s.charAt(next));
 			}
 			index = s.indexOf(subString, index + 1);
 		}
-		return false;
+		return characters;
+	}
+
+	//the characters preceding the occurrences of the substring, i.e., the characters c for which s.contains(c + subString) holds
+	private static BitSet precedingCharacters(String s, String subString) {
+		BitSet characters = new BitSet();
+		int index = s.indexOf(subString, 1);
+		//indexOf clamps the start to the length, so the empty substring of an empty string is found at 0
+		while(index > 0) {
+			characters.set(s.charAt(index - 1));
+			if(index == s.length()) {
+				break;
+			}
+			index = s.indexOf(subString, index + 1);
+		}
+		return characters;
+	}
+
+	private static boolean followedBy(BitSet followingCharacters, String s, String subString, String suffix) {
+		return suffix.length() == 1 ? followingCharacters.get(suffix.charAt(0)) : containsFollowedBy(s, subString, suffix);
 	}
 
 	public static String performReplacement(String completeString1, String completeString2, String subString1, String subString2, Constants LANG1, Constants LANG2) {
 		ReplacementKey key = new ReplacementKey(completeString1, completeString2, subString1, subString2, LANG1.ordinal(), LANG2.ordinal());
-		String cached = REPLACEMENT_CACHE.get(key);
+		Map<ReplacementKey, String> cache = REPLACEMENT_CACHE;
+		String cached = cache.get(key);
 		if(cached != null) {
 			return cached;
 		}
 		String result = computeReplacement(completeString1, completeString2, subString1, subString2, LANG1, LANG2);
-		if(REPLACEMENT_CACHE.size() >= MAX_CACHE_SIZE) {
-			REPLACEMENT_CACHE.clear();
+		if(cache.size() >= MAX_CACHE_SIZE) {
+			cache = new ConcurrentHashMap<>();
+			REPLACEMENT_CACHE = cache;
 		}
-		REPLACEMENT_CACHE.put(key, result);
+		cache.put(key, result);
 		return result;
 	}
 
 	private static String computeReplacement(String completeString1, String completeString2, String subString1, String subString2, Constants LANG1, Constants LANG2) {
 		String temp = new String(completeString1);
 		boolean replacementOccurred = false;
+		BitSet following1 = followingCharacters(temp, subString1);
+		BitSet following2 = followingCharacters(completeString2, subString2);
 		for(String character : SPECIAL_CHARACTERS) {
 			String character2 = character;
 			//cross-language assignment with different formatting, i.e., Java x=y; and Kotlin x = y
@@ -296,15 +324,14 @@ public class ReplacementUtil {
 					temp.endsWith(subString1 + LANG1.STATEMENT_TERMINATION) && completeString2.endsWith(subString2 + LANG2.STATEMENT_TERMINATION)) {
 				character2 = LANG2.STATEMENT_TERMINATION;
 			}
-			if(containsFollowedBy(temp, subString1, character) && containsFollowedBy(completeString2, subString2, character2)) {
-				StringBuffer sb = new StringBuffer();
-				Pattern p1 = Pattern.compile(Pattern.quote(subString1 + character));
-				Matcher m1 = p1.matcher(temp);
-				Pattern p2 = Pattern.compile(Pattern.quote(subString2 + character2));
-				Matcher m2 = p2.matcher(completeString2);
-				while(m1.find() && m2.find()) {
-					int start1 = m1.start();
-					int start2 = m2.start();
+			if(followedBy(following1, temp, subString1, character) && followedBy(following2, completeString2, subString2, character2)) {
+				StringBuilder sb = new StringBuilder();
+				String match1 = subString1 + character;
+				String match2 = subString2 + character2;
+				int from1 = 0, from2 = 0, appended1 = 0, start1, start2;
+				while((start1 = find(temp, match1, from1)) >= 0 && (start2 = find(completeString2, match2, from2)) >= 0) {
+					from1 = start1 + Math.max(match1.length(), 1);
+					from2 = start2 + Math.max(match2.length(), 1);
 					String characterBeforeMatch1 = start1 == 0 ? "" : String.valueOf(temp.charAt(start1 - 1));
 					String characterBeforeMatch2 = start2 == 0 ? "" : String.valueOf(completeString2.charAt(start2 - 1));
 					//cross-language arguments with different formatting, i.e., Java min(x,y) and Kotlin min(x, y)
@@ -327,36 +354,43 @@ public class ReplacementUtil {
 						compatible = elementShiftedInList(temp, start1, completeString2, start2);
 					}
 					if(compatible) {
-						m1.appendReplacement(sb, Matcher.quoteReplacement(subString2 + character));
+						sb.append(temp, appended1, start1).append(subString2).append(character);
+						appended1 = start1 + match1.length();
 						replacementOccurred = true;
 					}
 				}
-				m1.appendTail(sb);
+				sb.append(temp, appended1, temp.length());
 				temp = sb.toString();
+				following1 = followingCharacters(temp, subString1);
 			}
 		}
 		boolean resume = !replacementOccurred || (temp.contains(": " + subString1) && completeString2.contains(": " + subString2));
 		if(resume && !containsMethodSignatureOfAnonymousClass(completeString1, LANG1) && !containsMethodSignatureOfAnonymousClass(completeString2, LANG2)) {
+			BitSet preceding1 = precedingCharacters(temp, subString1);
+			BitSet preceding2 = precedingCharacters(completeString2, subString2);
 			for(String character : SPECIAL_CHARACTERS) {
-				if(containsPrecededBy(temp, character, subString1) && containsPrecededBy(completeString2, character, subString2)) {
-					StringBuffer sb = new StringBuffer();
-					Pattern p1 = Pattern.compile(Pattern.quote(character + subString1));
-					Matcher m1 = p1.matcher(temp);
-					Pattern p2 = Pattern.compile(Pattern.quote(character + subString2));
-					Matcher m2 = p2.matcher(completeString2);
-					while(m1.find() && m2.find()) {
-						int end1 = m1.end();
-						int end2 = m2.end();
+				if(preceding1.get(character.charAt(0)) && preceding2.get(character.charAt(0))) {
+					StringBuilder sb = new StringBuilder();
+					String match1 = character + subString1;
+					String match2 = character + subString2;
+					int from1 = 0, from2 = 0, appended1 = 0, start1, start2;
+					while((start1 = find(temp, match1, from1)) >= 0 && (start2 = find(completeString2, match2, from2)) >= 0) {
+						from1 = start1 + Math.max(match1.length(), 1);
+						from2 = start2 + Math.max(match2.length(), 1);
+						int end1 = start1 + match1.length();
+						int end2 = start2 + match2.length();
 						String characterAfterMatch1 = end1 == temp.length() ? "" : String.valueOf(temp.charAt(end1));
 						String characterAfterMatch2 = end2 == completeString2.length() ? "" : String.valueOf(completeString2.charAt(end2));
 						if(compatibleCharacterAfterMatch(characterAfterMatch1, characterAfterMatch2) ||
 								stringConcatWithCompatibleCharacterAfterMatch(subString1, subString2, characterAfterMatch1, characterAfterMatch2)) {
-							m1.appendReplacement(sb, Matcher.quoteReplacement(character + subString2));
+							sb.append(temp, appended1, start1).append(character).append(subString2);
+							appended1 = end1;
 							replacementOccurred = true;
 						}
 					}
-					m1.appendTail(sb);
+					sb.append(temp, appended1, temp.length());
 					temp = sb.toString();
+					preceding1 = precedingCharacters(temp, subString1);
 				}
 			}
 		}
@@ -426,19 +460,22 @@ public class ReplacementUtil {
 		return false;
 	}
 	
+	//the next occurrence of a substring like Matcher.find of its quoted pattern, which finds an empty substring at every position up to the length
+	private static int find(String s, String substring, int from) {
+		return from > s.length() ? -1 : s.indexOf(substring, from);
+	}
+
 	public static boolean sameCharsBeforeAfter(String completeString1, String completeString2, String commonSubString) {
-		Pattern p = Pattern.compile(Pattern.quote(commonSubString));
-		Matcher m1 = p.matcher(completeString1);
-		Matcher m2 = p.matcher(completeString2);
 		int matches = 0;
 		int compatibleMatches = 0;
-		while(m1.find() && m2.find()) {
-			int start1 = m1.start();
-			int start2 = m2.start();
+		int from1 = 0, from2 = 0, start1, start2;
+		while((start1 = find(completeString1, commonSubString, from1)) >= 0 && (start2 = find(completeString2, commonSubString, from2)) >= 0) {
+			from1 = start1 + Math.max(commonSubString.length(), 1);
+			from2 = start2 + Math.max(commonSubString.length(), 1);
 			String characterBeforeMatch1 = start1 == 0 ? "" : String.valueOf(completeString1.charAt(start1 - 1));
 			String characterBeforeMatch2 = start2 == 0 ? "" : String.valueOf(completeString2.charAt(start2 - 1));
-			int end1 = m1.end();
-			int end2 = m2.end();
+			int end1 = start1 + commonSubString.length();
+			int end2 = start2 + commonSubString.length();
 			String characterAfterMatch1 = end1 == completeString1.length() ? "" : String.valueOf(completeString1.charAt(end1));
 			String characterAfterMatch2 = end2 == completeString2.length() ? "" : String.valueOf(completeString2.charAt(end2));
 			if(characterBeforeMatch1.equals(characterBeforeMatch2) && characterAfterMatch1.equals(characterAfterMatch2)) {

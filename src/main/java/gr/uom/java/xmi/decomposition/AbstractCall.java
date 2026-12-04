@@ -594,8 +594,8 @@ public abstract class AbstractCall extends LeafExpression {
 			for(int i=0; i<arguments().size(); i++) {
 				String arg1 = arguments().get(i);
 				String arg2 = call.arguments().get(i);
-				String removeWhitespace1 = arg1.replaceAll("\s", "").replaceAll("\n", "").replaceAll(",", "");
-				String removeWhitespace2 = arg2.replaceAll("\s", "").replaceAll("\n", "").replaceAll(",", "");
+				String removeWhitespace1 = arg1.replace("\s", "").replace("\n", "").replace(",", "");
+				String removeWhitespace2 = arg2.replace("\s", "").replace("\n", "").replace(",", "");
 				if(removeWhitespace1.equals(removeWhitespace2)) {
 					count++;
 				}
@@ -890,8 +890,8 @@ public abstract class AbstractCall extends LeafExpression {
 		int commonTokens = 0;
 		if(this.getExpression() != null && call.getExpression() == null && call.arguments().contains(this.getExpression())) {
 			expressionBecomesArgument = true;
-			String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(this.getName());
-			String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(call.getName());
+			String[] tokens1 = LeafType.splitCamelCase(this.getName());
+			String[] tokens2 = LeafType.splitCamelCase(call.getName());
 			for(String token1 : tokens1) {
 				for(String token2 : tokens2) {
 					if(token1.equals(token2)) {
@@ -902,8 +902,8 @@ public abstract class AbstractCall extends LeafExpression {
 		}
 		else if(this.getExpression() == null && call.getExpression() != null && this.arguments().contains(call.getExpression())) {
 			expressionBecomesArgument = true;
-			String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(this.getName());
-			String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(call.getName());
+			String[] tokens1 = LeafType.splitCamelCase(this.getName());
+			String[] tokens2 = LeafType.splitCamelCase(call.getName());
 			for(String token1 : tokens1) {
 				for(String token2 : tokens2) {
 					if(token1.equals(token2)) {
@@ -981,8 +981,8 @@ public abstract class AbstractCall extends LeafExpression {
 			return true;
 		if(this.getName().equals("assertTrue") && call.getName().equals("assertEquals"))
 			return true;
-		String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(this.getName());
-		String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(call.getName());
+		String[] tokens1 = LeafType.splitCamelCase(this.getName());
+		String[] tokens2 = LeafType.splitCamelCase(call.getName());
 		if(tokens1.length == tokens2.length) {
 			int commonTokens = 0;
 			int indexOfUnmatched = -1;
@@ -1026,8 +1026,8 @@ public abstract class AbstractCall extends LeafExpression {
 	}
 
 	private boolean commonTokens(AbstractCall call, boolean strict) {
-		String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(this.getName());
-		String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(call.getName());
+		String[] tokens1 = LeafType.splitCamelCase(this.getName());
+		String[] tokens2 = LeafType.splitCamelCase(call.getName());
 		if(tokens1.length == 1 && tokens2.length == 1 && tokens1[0].contains("_") && tokens2[0].contains("_")) {
 			tokens1 = this.getName().split("_");
 			tokens2 = call.getName().split("_");
@@ -1926,8 +1926,8 @@ public abstract class AbstractCall extends LeafExpression {
 			}
 		}
 		if(LANG.equals(Constants.TYPESCRIPT)) {
-			String removeWhitespace1 = s1.replaceAll("\s", "").replaceAll("\n", "").replaceAll(",", "");
-			String removeWhitespace2 = s2.replaceAll("\s", "").replaceAll("\n", "").replaceAll(",", "");
+			String removeWhitespace1 = s1.replace("\s", "").replace("\n", "").replace(",", "");
+			String removeWhitespace2 = s2.replace("\s", "").replace("\n", "").replace(",", "");
 			if(removeWhitespace1.equals(removeWhitespace2)) {
 				return true;
 			}
@@ -1951,8 +1951,8 @@ public abstract class AbstractCall extends LeafExpression {
 		if(reservedTokens1.isEmpty() || !reservedTokens1.equals(reservedTokens2)) {
 			return false;
 		}
-		String[] tokens1 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(s1);
-		String[] tokens2 = LeafType.CAMEL_CASE_SPLIT_PATTERN.split(s2);
+		String[] tokens1 = LeafType.splitCamelCase(s1);
+		String[] tokens2 = LeafType.splitCamelCase(s2);
 		List<String> tokenList1 = new ArrayList<String>();
 		for(String token : tokens1) {
 			if(token.contains("(") && !token.contains("()")) {

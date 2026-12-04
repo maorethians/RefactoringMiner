@@ -82,9 +82,15 @@ public class TestKotlinDatasetRefactorings {
 					.or(Refactorings.RemoveMethodModifier.getValue())
 					.or(Refactorings.RemoveClassModifier.getValue())
 					.or(Refactorings.RemoveVariableModifier.getValue())
-					.or(Refactorings.MergeParameter.getValue());
+					.or(Refactorings.MergeParameter.getValue())
+					.or(Refactorings.MergeAttribute.getValue())
+					.or(Refactorings.ExtractTypeAlias.getValue())
+					.or(Refactorings.MoveTypeAlias.getValue())
+					.or(Refactorings.RenameTypeAlias.getValue())
+					.or(Refactorings.MoveAndRenameTypeAlias.getValue())
+					.or(Refactorings.ChangeTypeAliasAccessModifier.getValue());
 		TestBuilder test = new TestBuilder(detector, REPOS, types);
 		RefactoringPopulator.prepareKotlinRefactorings(test, types);
-		test.assertExpectationsWithGitHubAPI(2104, 4, 0);
+		test.assertExpectationsWithGitHubAPI(2119, 4, 0);
 	}
 }
