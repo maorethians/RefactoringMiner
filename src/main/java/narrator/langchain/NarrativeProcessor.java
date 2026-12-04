@@ -35,7 +35,7 @@ public class NarrativeProcessor {
         for (int i = 0; i < chapters.size(); i++) {
             System.out.println(i + 1 + "/" + chapters.size());
             Narrator.ChapterUnit chapter = chapters.get(i);
-            state.setResult(chapter, langchainClient.reviewChapter(chapter.getContent(), rawDiff));
+            state.setResult(chapter, langchainClient.reviewChapter(chapter.getContent(), chapter.getMap(), rawDiff));
         }
 
         // 3. Final compilation

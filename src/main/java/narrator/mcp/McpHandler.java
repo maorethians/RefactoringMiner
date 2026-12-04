@@ -256,7 +256,7 @@ public class McpHandler {
         }
 
         Narrator.ChapterUnit chapter = flatChapters.get(startProgress);
-        String content = chapter.getContent();
+        String content = chapter.getPromptContent();
         String header = String.format("[Chapter %d of %d]\n", startProgress + 1, flatChapters.size());
         narrator.incrementProgress(level);
 
@@ -294,7 +294,7 @@ public class McpHandler {
         }
 
         Narrator.ChapterUnit chapter = flatChapters.get(progress);
-        String content = chapter.getContent();
+        String content = chapter.getPromptContent();
         String header = String.format("[Chapter %d of %d]\n", progress + 1, flatChapters.size());
         narrator.incrementProgress(level);
 

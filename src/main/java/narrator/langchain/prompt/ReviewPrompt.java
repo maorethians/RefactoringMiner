@@ -6,8 +6,10 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.refactoringminer.astDiff.graph.Node;
 import org.refactoringminer.astDiff.graph.cluster.representation.RawRepresentation;
+import org.refactoringminer.astDiff.graph.cluster.traverse.ChapterPlanner;
 
 public class ReviewPrompt {
   // This is necessary for terminating the agent and preventing it from falling in a loop
@@ -17,6 +19,16 @@ public class ReviewPrompt {
 
   private static final Pattern OPTIONAL_PREFIX_ID_PATTERN = Pattern.compile(
           "(?<![\\p{Alnum}#])" + Pattern.quote(Node.PROMPT_ID_PREFIX) + "?" + Node.PROMPT_ID_BODY_REGEX);
+
+  // The tokens of a chapter the prompt reviewing it leaves of the budget of a prompt (see ChapterPlanner#budget)
+  public static int chapterBudget(boolean rawDiff) {
+    return ChapterPlanner.budget(new ReviewPrompt().chapterResult("", rawDiff));
+  }
+
+  // The tokens of the findings the prompt compiling them leaves of that budget
+  public static int findingsBudget() {
+    return ChapterPlanner.budget(new ReviewPrompt().result(List.of()));
+  }
 
   private String specification(boolean rawDiff) {
     return rawDiff ? rawDiffSpecification() : RawRepresentation.specification();
@@ -40,6 +52,12 @@ public class ReviewPrompt {
   }
 
   public String chapterResult(String content, boolean rawDiff) {
+    return chapterResult(content, null, rawDiff);
+  }
+
+  // The prompt reviewing a chapter; the map tells what the other chapters of the pull request hold (none for a single
+  // chapter, see RawRepresentation#chapterMap)
+  public String chapterResult(String content, @Nullable String map, boolean rawDiff) {
     StringBuilder prompt = new StringBuilder();
 
     prompt.append("## Role\n")
@@ -63,13 +81,27 @@ public class ReviewPrompt {
             .append("such as code comments, tool-generated indicators (like @Generated annotations), or other metadata.\n\n");
 
     prompt.append("## Strict Focus Rules\n")
-            .append("The ").append(rawDiff ? "" : "dependencies and ").append("unchanged lines are background information only. Your comments must address the changed lines — never produce comments targeting code outside this chapter.\n")
-            .append("\n");
+            .append("The ").append(rawDiff ? "" : "dependencies and ").append("unchanged lines are background information only. Your comments must address the changed lines — never produce comments targeting code outside this chapter.\n");
+    if (map != null) {
+      prompt.append("A <dependency> carrying diff is a change another chapter reviews: do not review it here. ")
+              .append("When a diff of this chapter does not work with that change as the dependency shows it (it breaks what a changed method now expects, ")
+              .append("or misses what it now returns or throws), write the comment on the diff of this chapter and add the id the dependency carries to the ids of the comment.\n")
+              .append("Code this chapter does not show may be changed in another chapter: do not report as missing from the pull request ")
+              .append("what the chapters listed below hold (a test, a caller, a declaration).\n");
+    }
+    prompt.append("\n");
 
     prompt.append("## Reply limit\n")
             .append("- Before ending your response, confirm you have given every <diff> in the chapter one pass. ")
             .append("Reviewing an implementation does not cover its header, interface, or configuration counterpart—being the smaller or secondary member of the chapter is not a reason to skip it.\n")
             .append("- If a code issue has been identified and confirmed, write a review comment for it in the format given below.\n\n");
+
+    if (map != null) {
+      prompt.append("### CHAPTERS OF THE PULL REQUEST\n")
+              .append("The following block names the chapters this chapter relies on (those reading after it apart), lists what the chapters relying on it change, by the locations of their diffs, ")
+              .append("and the files the other chapters change, each file by its name:\n")
+              .append(map).append("\n\n");
+    }
 
     prompt.append("### CURRENT CHAPTER\n")
             .append("The following block contains the changes that make up the current chapter, in the representation described above. It is the code under review:\n")

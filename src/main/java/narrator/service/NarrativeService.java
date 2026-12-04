@@ -1,5 +1,6 @@
 package narrator.service;
 
+import narrator.langchain.prompt.ReviewPrompt;
 import narrator.mcp.html.NarrativeHtmlGenerator;
 import org.jgrapht.Graph;
 import org.refactoringminer.astDiff.graph.*;
@@ -47,7 +48,7 @@ public class NarrativeService {
 
         List<Narrator.ChapterUnit> flatChapters = null;
         for (int length = Node.PROMPT_ID_LENGTH; length <= Node.MAX_PROMPT_ID_LENGTH; length++) {
-            flatChapters = root.getNarrator().getFlatChapters(level, length, true);
+            flatChapters = root.getNarrator().getFlatChapters(level, length, true, ReviewPrompt.chapterBudget(false));
 
             List<String> promptIds = flatChapters.stream()
                 .map(fc -> fc.getAnchoredNodes().stream().map(ReviewNode::getPromptId).toList())
@@ -144,7 +145,8 @@ public class NarrativeService {
 
         List<String> prompts = rawNodes.stream().map(RawNode::prompt).toList();
         List<Narrator.ChapterUnit> chapters = new ArrayList<>();
-        for (List<Integer> split : Splitter.createBalancedSplits(prompts)) {
+        // A raw diff tells no relation between its hunks, so they are grouped as they come
+        for (List<Integer> split : ChapterPlanner.sequence(prompts, ReviewPrompt.chapterBudget(true))) {
             Narrator.ChapterUnit chapter = new Narrator.ChapterUnit();
             for (Integer index : split) {
                 chapter.append(prompts.get(index));

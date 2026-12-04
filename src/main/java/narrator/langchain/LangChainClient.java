@@ -5,7 +5,7 @@ import dev.langchain4j.model.chat.ChatLanguageModel;
 import dev.langchain4j.model.ollama.OllamaChatModel;
 import dev.langchain4j.model.openai.OpenAiChatModel;
 import narrator.langchain.prompt.ReviewPrompt;
-import org.refactoringminer.astDiff.graph.cluster.traverse.Splitter;
+import org.refactoringminer.astDiff.graph.cluster.traverse.ChapterPlanner;
 
 import java.io.InterruptedIOException;
 import java.time.Duration;
@@ -68,16 +68,16 @@ public class LangChainClient {
         }
     }
 
-    public String reviewChapter(String content, boolean rawDiff) {
+    public String reviewChapter(String content, String map, boolean rawDiff) {
         System.out.println("result");
-        String result = call(this.prompt.chapterResult(content, rawDiff));
+        String result = call(this.prompt.chapterResult(content, map, rawDiff));
         return result.replace(ReviewPrompt.END_OF_AUDIT, "").trim();
     }
 
     public List<ReviewPrompt.ReviewComment> compileResults(List<String> results) throws SynthesisFailedException {
         List<ReviewPrompt.ReviewComment> finalResult = new ArrayList<>();
 
-        List<List<Integer>> splits = Splitter.createBalancedSplits(results);
+        List<List<Integer>> splits = ChapterPlanner.sequence(results, ReviewPrompt.findingsBudget());
         for (int i = 0; i < splits.size(); i++) {
             List<Integer> split = splits.get(i);
 
